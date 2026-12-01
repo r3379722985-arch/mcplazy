@@ -1,0 +1,105 @@
+package config
+
+import (
+	"os"
+	"path/filepath"
+	"testing"
+	"time"
+)
+
+func TestLoadDefaultsAndValidation(t *testing.T) {
+	dir := t.TempDir()
+	cfgPath := filepath.Join(dir, "config.json")
+	content := `{
+		"idleTimeout": "2m",
+		"callTimeout": 45,
+		"startupTimeout": null,
+		"mcpServers": {
+			"demo": {
+				"command": "echo",
+				"args": ["hi"],
+				"allowTools": ["read_*", "list_*"],
+				"denyTools": ["read_secret"]
+			}
+		}
+	}`
+	if err := os.WriteFile(cfgPath, []byte(content), 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load failed: %v", err)
+	}
+	if cfg.IdleTimeout.Duration != 2*time.Minute {
+		t.Fatalf("expected 2m idleTimeout, got %v", cfg.IdleTimeout.Duration)
+	}
+	if cfg.StartupTimeout.Duration != DefaultStartupTimeout {
+		t.Fatalf("expected default startupTimeout for null, got %v", cfg.StartupTimeout.Duration)
+	}
+	if cfg.CallTimeout.Duration != 45*time.Second {
+		t.Fatalf("expected 45s callTimeout, got %v", cfg.CallTimeout.Duration)
+	}
+	demo := cfg.Servers["demo"]
+	if demo.IdleTimeout.Duration != 2*time.Minute {
+		t.Fatalf("expected inherited server idleTimeout 2m, got %v", demo.IdleTimeout.Duration)
+	}
+	expectedCache := filepath.Join(dir, "tools_cache.json")
+	if cfg.CachePath != expectedCache {
+		t.Fatalf("expected cachePath %q, got %q", expectedCache, cfg.CachePath)
+	}
+
+	if !demo.IsToolAllowed("read_file") {
+		t.Fatalf("expected read_file to be allowed")
+	}
+	if demo.IsToolAllowed("read_secret") {
+		t.Fatalf("expected denyTools to override allowTools for read_secret")
+	}
+	if demo.IsToolAllowed("write_file") {
+		t.Fatalf("expected write_file to be rejected by allowTools")
+	}
+}
+
+func TestValidateRejectsBadGlobAndCheckDetectsMissingCommand(t *testing.T) {
+	bad := &Config{
+		Servers: map[string]ServerConfig{
+			"bad": {
+				Command:   "echo",
+				DenyTools: []string{"[unclosed"},
+			},
+		},
+	}
+	bad.ApplyDefaults("")
+	if err := bad.Validate(); err == nil {
+		t.Fatalf("expected invalid glob pattern to fail validation")
+	}
+
+	cfg := &Config{
+		Servers: map[string]ServerConfig{
+			"ok": {
+				Command: os.Args[0],
+				Dir:     t.TempDir(),
+			},
+			"missing": {
+				Command: "mcplazy_definitely_nonexistent_binary_xyz",
+			},
+		},
+	}
+	cfg.ApplyDefaults("")
+	results := cfg.Check()
+	if len(results) != 2 {
+		t.Fatalf("expected 2 check results, got %d", len(results))
+	}
+	var okSeen, missingSeen bool
+	for _, r := range results {
+		if r.Server == "ok" && r.OK {
+			okSeen = true
+		}
+		if r.Server == "missing" && !r.OK {
+			missingSeen = true
+		}
+	}
+	if !okSeen || !missingSeen {
+		t.Fatalf("unexpected check results: %+v", results)
+	}
+}
