@@ -9,14 +9,19 @@ import (
 	"path"
 	"path/filepath"
 	"sort"
+	"strings"
 	"time"
 )
 
 const (
-	DefaultIdleTimeout    = 5 * time.Minute
-	DefaultStartupTimeout = 30 * time.Second
-	DefaultCallTimeout    = 60 * time.Second
-	DefaultReapInterval   = 15 * time.Second
+	DefaultIdleTimeout      = 5 * time.Minute
+	DefaultStartupTimeout   = 30 * time.Second
+	DefaultCallTimeout      = 60 * time.Second
+	DefaultReapInterval     = 15 * time.Second
+	DefaultCircuitThreshold = 3
+	DefaultCircuitCooldown  = 30 * time.Second
+	DefaultMaxResultBytes   = 64 * 1024 // 64 KiB
+	DefaultLoopWindow       = 60 * time.Second
 )
 
 // Duration wraps time.Duration with JSON string/number unmarshaling.
@@ -59,28 +64,126 @@ func (d Duration) MarshalJSON() ([]byte, error) {
 
 // Config is the top-level mcplazy configuration.
 type Config struct {
-	CachePath      string                  `json:"cachePath"`
-	IdleTimeout    Duration                `json:"idleTimeout"`
-	StartupTimeout Duration                `json:"startupTimeout"`
-	CallTimeout    Duration                `json:"callTimeout"`
-	ReapInterval   Duration                `json:"reapInterval"`
-	Servers        map[string]ServerConfig `json:"mcpServers"`
+	CachePath         string                  `json:"cachePath"`
+	IdleTimeout       Duration                `json:"idleTimeout"`
+	StartupTimeout    Duration                `json:"startupTimeout"`
+	CallTimeout       Duration                `json:"callTimeout"`
+	ReapInterval      Duration                `json:"reapInterval"`
+	MaxRunningServers int                     `json:"maxRunningServers,omitempty"`
+	CircuitThreshold  int                     `json:"circuitThreshold,omitempty"`
+	CircuitCooldown   Duration                `json:"circuitCooldown,omitempty"`
+	ValidateArgs      *bool                   `json:"validateArgs,omitempty"`
+	RedactSecrets     *bool                   `json:"redactSecrets,omitempty"`
+	MaxResultBytes    int                     `json:"maxResultBytes,omitempty"`
+	SpillDir          string                  `json:"spillDir,omitempty"`
+	LoopThreshold     int                     `json:"loopThreshold,omitempty"`
+	LoopWindow        Duration                `json:"loopWindow,omitempty"`
+	Servers           map[string]ServerConfig `json:"mcpServers"`
 }
 
 // ServerConfig describes a single downstream stdio MCP server.
 type ServerConfig struct {
-	Description    string            `json:"description,omitempty"`
-	Command        string            `json:"command"`
-	Args           []string          `json:"args,omitempty"`
-	Env            map[string]string `json:"env,omitempty"`
-	Dir            string            `json:"dir,omitempty"`
-	Tags           []string          `json:"tags,omitempty"`
-	AllowTools     []string          `json:"allowTools,omitempty"`
-	DenyTools      []string          `json:"denyTools,omitempty"`
-	IdleTimeout    Duration          `json:"idleTimeout,omitempty"`
-	StartupTimeout Duration          `json:"startupTimeout,omitempty"`
-	CallTimeout    Duration          `json:"callTimeout,omitempty"`
-	Disabled       bool              `json:"disabled,omitempty"`
+	Description      string            `json:"description,omitempty"`
+	Command          string            `json:"command"`
+	Args             []string          `json:"args,omitempty"`
+	Env              map[string]string `json:"env,omitempty"`
+	Dir              string            `json:"dir,omitempty"`
+	Tags             []string          `json:"tags,omitempty"`
+	AllowTools       []string          `json:"allowTools,omitempty"`
+	DenyTools        []string          `json:"denyTools,omitempty"`
+	IdleTimeout      Duration          `json:"idleTimeout,omitempty"`
+	StartupTimeout   Duration          `json:"startupTimeout,omitempty"`
+	CallTimeout      Duration          `json:"callTimeout,omitempty"`
+	MaxConcurrent    int               `json:"maxConcurrent,omitempty"`
+	CircuitThreshold int               `json:"circuitThreshold,omitempty"`
+	CircuitCooldown  Duration          `json:"circuitCooldown,omitempty"`
+	ValidateArgs     *bool             `json:"validateArgs,omitempty"`
+	RedactSecrets    *bool             `json:"redactSecrets,omitempty"`
+	MaxResultBytes   int               `json:"maxResultBytes,omitempty"`
+	InheritEnv       *bool             `json:"inheritEnv,omitempty"`
+	KeepWarm         bool              `json:"keepWarm,omitempty"`
+	Disabled         bool              `json:"disabled,omitempty"`
+}
+
+// ValidateArgsEnabled reports whether pre-flight JSON Schema argument validation is enabled.
+func (s ServerConfig) ValidateArgsEnabled() bool {
+	if s.ValidateArgs == nil {
+		return true
+	}
+	return *s.ValidateArgs
+}
+
+// RedactSecretsEnabled reports whether output secret redaction is enabled.
+func (s ServerConfig) RedactSecretsEnabled() bool {
+	if s.RedactSecrets == nil {
+		return true
+	}
+	return *s.RedactSecrets
+}
+
+// InheritEnvEnabled reports whether the child process inherits the host environment.
+func (s ServerConfig) InheritEnvEnabled() bool {
+	if s.InheritEnv == nil {
+		return true
+	}
+	return *s.InheritEnv
+}
+
+// ExpandEnvString expands ${VAR} and ${VAR:-default} placeholders using os.LookupEnv.
+func ExpandEnvString(s string) string {
+	if !strings.Contains(s, "${") {
+		return s
+	}
+	var b strings.Builder
+	b.Grow(len(s))
+	for i := 0; i < len(s); {
+		if i+1 < len(s) && s[i] == '$' && s[i+1] == '{' {
+			end := strings.IndexByte(s[i+2:], '}')
+			if end >= 0 {
+				expr := s[i+2 : i+2+end]
+				name, defVal, hasDef := strings.Cut(expr, ":-")
+				if name == "" {
+					b.WriteString(s[i : i+2+end+1])
+					i += 2 + end + 1
+					continue
+				}
+				if val, ok := os.LookupEnv(name); ok && (val != "" || !hasDef) {
+					b.WriteString(val)
+				} else if hasDef {
+					b.WriteString(defVal)
+				}
+				i += 2 + end + 1
+				continue
+			}
+		}
+		b.WriteByte(s[i])
+		i++
+	}
+	return b.String()
+}
+
+// SameLaunchSpec reports whether two ServerConfigs spawn the exact same OS process.
+func (s ServerConfig) SameLaunchSpec(other ServerConfig) bool {
+	if s.Command != other.Command || s.Dir != other.Dir || s.InheritEnvEnabled() != other.InheritEnvEnabled() {
+		return false
+	}
+	if len(s.Args) != len(other.Args) {
+		return false
+	}
+	for i := range s.Args {
+		if s.Args[i] != other.Args[i] {
+			return false
+		}
+	}
+	if len(s.Env) != len(other.Env) {
+		return false
+	}
+	for k, v := range s.Env {
+		if ov, ok := other.Env[k]; !ok || ov != v {
+			return false
+		}
+	}
+	return true
 }
 
 // IsToolAllowed evaluates denyTools (highest precedence) and allowTools glob patterns.
@@ -110,6 +213,8 @@ type CheckResult struct {
 	Error   string
 }
 
+func boolPtr(v bool) *bool { return &v }
+
 // Load reads and validates a JSON config file.
 func Load(cfgPath string) (*Config, error) {
 	data, err := os.ReadFile(cfgPath)
@@ -127,7 +232,7 @@ func Load(cfgPath string) (*Config, error) {
 	return &cfg, nil
 }
 
-// ApplyDefaults fills missing timeouts and resolves relative cache paths.
+// ApplyDefaults fills missing timeouts, guard defaults, and resolves relative paths.
 func (c *Config) ApplyDefaults(baseDir string) {
 	if c.IdleTimeout.Duration <= 0 {
 		c.IdleTimeout.Duration = DefaultIdleTimeout
@@ -141,13 +246,52 @@ func (c *Config) ApplyDefaults(baseDir string) {
 	if c.ReapInterval.Duration <= 0 {
 		c.ReapInterval.Duration = DefaultReapInterval
 	}
+	if c.CircuitThreshold == 0 {
+		c.CircuitThreshold = DefaultCircuitThreshold
+	}
+	if c.CircuitCooldown.Duration <= 0 {
+		c.CircuitCooldown.Duration = DefaultCircuitCooldown
+	}
+	if c.MaxResultBytes == 0 {
+		c.MaxResultBytes = DefaultMaxResultBytes
+	}
+	if c.ValidateArgs == nil {
+		c.ValidateArgs = boolPtr(true)
+	}
+	if c.RedactSecrets == nil {
+		c.RedactSecrets = boolPtr(true)
+	}
+	c.CachePath = ExpandEnvString(c.CachePath)
+	c.SpillDir = ExpandEnvString(c.SpillDir)
 	if c.CachePath == "" {
 		c.CachePath = "tools_cache.json"
 	}
 	if !filepath.IsAbs(c.CachePath) && baseDir != "" && baseDir != "." {
 		c.CachePath = filepath.Join(baseDir, c.CachePath)
 	}
+	if c.LoopWindow.Duration <= 0 {
+		c.LoopWindow.Duration = DefaultLoopWindow
+	}
+	if c.SpillDir != "" && !filepath.IsAbs(c.SpillDir) && baseDir != "" && baseDir != "." {
+		c.SpillDir = filepath.Join(baseDir, c.SpillDir)
+	}
 	for name, srv := range c.Servers {
+		srv.Command = ExpandEnvString(srv.Command)
+		srv.Dir = ExpandEnvString(srv.Dir)
+		if len(srv.Args) > 0 {
+			expandedArgs := make([]string, len(srv.Args))
+			for i, a := range srv.Args {
+				expandedArgs[i] = ExpandEnvString(a)
+			}
+			srv.Args = expandedArgs
+		}
+		if len(srv.Env) > 0 {
+			expandedEnv := make(map[string]string, len(srv.Env))
+			for k, v := range srv.Env {
+				expandedEnv[k] = ExpandEnvString(v)
+			}
+			srv.Env = expandedEnv
+		}
 		if srv.IdleTimeout.Duration <= 0 {
 			srv.IdleTimeout.Duration = c.IdleTimeout.Duration
 		}
@@ -157,12 +301,39 @@ func (c *Config) ApplyDefaults(baseDir string) {
 		if srv.CallTimeout.Duration <= 0 {
 			srv.CallTimeout.Duration = c.CallTimeout.Duration
 		}
+		if srv.CircuitThreshold == 0 {
+			srv.CircuitThreshold = c.CircuitThreshold
+		}
+		if srv.CircuitCooldown.Duration <= 0 {
+			srv.CircuitCooldown.Duration = c.CircuitCooldown.Duration
+		}
+		if srv.MaxResultBytes == 0 {
+			srv.MaxResultBytes = c.MaxResultBytes
+		}
+		if srv.ValidateArgs == nil {
+			srv.ValidateArgs = boolPtr(*c.ValidateArgs)
+		}
+		if srv.RedactSecrets == nil {
+			srv.RedactSecrets = boolPtr(*c.RedactSecrets)
+		}
 		c.Servers[name] = srv
 	}
 }
 
-// Validate checks required fields and tool glob syntax.
+// Validate checks required fields, limits, and tool glob syntax.
 func (c *Config) Validate() error {
+	if c.MaxRunningServers < 0 {
+		return errors.New("config: maxRunningServers cannot be negative")
+	}
+	if c.CircuitThreshold < -1 {
+		return errors.New("config: circuitThreshold must be >= -1")
+	}
+	if c.MaxResultBytes < -1 {
+		return errors.New("config: maxResultBytes must be >= -1")
+	}
+	if c.LoopThreshold < 0 || c.LoopThreshold == 1 {
+		return errors.New("config: loopThreshold must be 0 (disabled) or >= 2")
+	}
 	if len(c.Servers) == 0 {
 		return errors.New("config: mcpServers must contain at least one server")
 	}
@@ -175,6 +346,15 @@ func (c *Config) Validate() error {
 		}
 		if srv.Command == "" {
 			return fmt.Errorf("config: server %q missing command", name)
+		}
+		if srv.MaxConcurrent < 0 {
+			return fmt.Errorf("config: server %q maxConcurrent cannot be negative", name)
+		}
+		if srv.CircuitThreshold < -1 {
+			return fmt.Errorf("config: server %q circuitThreshold must be >= -1", name)
+		}
+		if srv.MaxResultBytes < -1 {
+			return fmt.Errorf("config: server %q maxResultBytes must be >= -1", name)
 		}
 		for _, pat := range srv.AllowTools {
 			if _, err := path.Match(pat, ""); err != nil {

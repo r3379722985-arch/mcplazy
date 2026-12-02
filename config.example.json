@@ -4,6 +4,14 @@
   "startupTimeout": "30s",
   "callTimeout": "60s",
   "reapInterval": "15s",
+  "maxRunningServers": 4,
+  "circuitThreshold": 3,
+  "circuitCooldown": "30s",
+  "validateArgs": true,
+  "redactSecrets": true,
+  "maxResultBytes": 65536,
+  "loopThreshold": 5,
+  "loopWindow": "60s",
   "mcpServers": {
     "filesystem": {
       "description": "Local filesystem read/write tools",
@@ -11,18 +19,22 @@
       "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
       "env": {},
       "tags": ["file", "fs", "local"],
-      "denyTools": ["delete_*", "remove_*"]
+      "denyTools": ["delete_*", "remove_*"],
+      "keepWarm": true,
+      "maxConcurrent": 4
     },
     "github": {
       "description": "GitHub repository, issues, and PR tools",
       "command": "npx",
       "args": ["-y", "@modelcontextprotocol/server-github"],
       "env": {
-        "GITHUB_PERSONAL_ACCESS_TOKEN": "ghp_replace_me"
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_PERSONAL_ACCESS_TOKEN:-replace_me}"
       },
+      "inheritEnv": false,
       "tags": ["git", "github", "repo"],
       "idleTimeout": "3m",
-      "allowTools": ["get_*", "list_*", "search_*", "create_issue"]
+      "allowTools": ["get_*", "list_*", "search_*", "create_issue"],
+      "maxConcurrent": 2
     }
   }
 }

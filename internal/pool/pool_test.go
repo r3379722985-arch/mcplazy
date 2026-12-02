@@ -9,6 +9,7 @@ import (
 	"os"
 	"os/exec"
 	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
@@ -27,7 +28,6 @@ func TestHelperProcess(t *testing.T) {
 	}
 	defer os.Exit(0)
 
-	// Emit stderr noise and a stray non-JSON stdout line to verify resilience.
 	fmt.Fprintln(os.Stderr, "mock server booting")
 	fmt.Fprintln(os.Stdout, "stray non-json startup notice")
 
@@ -51,7 +51,7 @@ func TestHelperProcess(t *testing.T) {
 			resp, _ := jsonrpc.NewResponse(msg.ID, map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "mock-mcp", "version": "0.2.3"},
+				"serverInfo":      map[string]any{"name": "mock-mcp", "version": "0.4.3"},
 			})
 			_ = writer.WriteMessage(resp)
 
@@ -77,18 +77,18 @@ func TestHelperProcess(t *testing.T) {
 			case "crash":
 				os.Exit(2)
 			case "fork_hold":
-				// Spawn a grandchild inheriting stdout/stderr, then exit after responding.
 				gc := exec.Command(os.Args[0], "-test.run=TestHelperProcess", "--")
 				gc.Env = append(os.Environ(), "GO_WANT_GRANDCHILD_SLEEP=1")
 				gc.Stdout = os.Stdout
 				gc.Stderr = os.Stderr
 				_ = gc.Start()
 			case "slow":
-				time.Sleep(300 * time.Millisecond)
+				time.Sleep(250 * time.Millisecond)
 			}
+			tag := os.Getenv("MOCK_TAG")
 			resp, _ := jsonrpc.NewResponse(msg.ID, map[string]any{
 				"content": []map[string]any{
-					{"type": "text", "text": "ok:" + p.Name},
+					{"type": "text", "text": "ok:" + p.Name + ":" + tag},
 				},
 			})
 			_ = writer.WriteMessage(resp)
@@ -99,6 +99,14 @@ func TestHelperProcess(t *testing.T) {
 	}
 }
 
+func mockServerCfg(tag string) config.ServerConfig {
+	return config.ServerConfig{
+		Command: os.Args[0],
+		Args:    []string{"-test.run=TestHelperProcess", "--"},
+		Env:     map[string]string{"GO_WANT_MOCK_MCP": "1", "MOCK_TAG": tag},
+	}
+}
+
 func newTestConfig(idle, reap time.Duration) *config.Config {
 	cfg := &config.Config{
 		IdleTimeout:    config.Duration{Duration: idle},
@@ -106,11 +114,7 @@ func newTestConfig(idle, reap time.Duration) *config.Config {
 		CallTimeout:    config.Duration{Duration: 10 * time.Second},
 		ReapInterval:   config.Duration{Duration: reap},
 		Servers: map[string]config.ServerConfig{
-			"mock": {
-				Command: os.Args[0],
-				Args:    []string{"-test.run=TestHelperProcess", "--"},
-				Env:     map[string]string{"GO_WANT_MOCK_MCP": "1"},
-			},
+			"mock": mockServerCfg("v1"),
 		},
 	}
 	cfg.ApplyDefaults("")
@@ -123,7 +127,6 @@ func TestPoolLazyStartReuseAndIdleReap(t *testing.T) {
 	p := New(cfg, &stderr)
 	defer p.Close()
 
-	// 1. Starts with 0 processes.
 	st := p.Stats()
 	if len(st) != 1 || st[0].State != StateStopped || st[0].ColdStarts != 0 {
 		t.Fatalf("expected stopped with 0 cold starts, got %+v", st)
@@ -132,7 +135,6 @@ func TestPoolLazyStartReuseAndIdleReap(t *testing.T) {
 		t.Fatalf("expected nil LastActiveAt before first call, got %v", st[0].LastActiveAt)
 	}
 
-	// 2. Concurrent calls should trigger exactly 1 cold start (single-flight).
 	var wg sync.WaitGroup
 	for i := 0; i < 4; i++ {
 		wg.Add(1)
@@ -151,7 +153,6 @@ func TestPoolLazyStartReuseAndIdleReap(t *testing.T) {
 		t.Fatalf("expected 1 cold start & 4 calls & running, got %+v", st[0])
 	}
 
-	// 3. Wait for idle timeout to reap the process.
 	deadline := time.Now().Add(2 * time.Second)
 	for time.Now().Before(deadline) {
 		st = p.Stats()
@@ -164,7 +165,6 @@ func TestPoolLazyStartReuseAndIdleReap(t *testing.T) {
 		t.Fatalf("expected server reaped after idle timeout, got %+v", st[0])
 	}
 
-	// 4. Crash recovery: crash the process, then verify immediate retry cold-starts cleanly.
 	_, err := p.Call(context.Background(), "mock", "tools/call", map[string]any{"name": "crash"})
 	if err == nil {
 		t.Fatalf("expected error when mock server crashes")
@@ -172,6 +172,150 @@ func TestPoolLazyStartReuseAndIdleReap(t *testing.T) {
 	_, err = p.Call(context.Background(), "mock", "tools/call", map[string]any{"name": "echo"})
 	if err != nil {
 		t.Fatalf("expected automatic recovery after crash, got: %v", err)
+	}
+}
+
+func TestPoolLRUEvictionKeepWarmAndConcurrencyLimit(t *testing.T) {
+	sWarm := mockServerCfg("warm")
+	sWarm.KeepWarm = true
+
+	sA := mockServerCfg("a")
+	sB := mockServerCfg("b")
+	sB.MaxConcurrent = 1
+
+	cfg := &config.Config{
+		IdleTimeout:       config.Duration{Duration: 150 * time.Millisecond},
+		StartupTimeout:    config.Duration{Duration: 10 * time.Second},
+		CallTimeout:       config.Duration{Duration: 10 * time.Second},
+		ReapInterval:      config.Duration{Duration: 40 * time.Millisecond},
+		MaxRunningServers: 2,
+		Servers: map[string]config.ServerConfig{
+			"warm": sWarm,
+			"a":    sA,
+			"b":    sB,
+		},
+	}
+	cfg.ApplyDefaults("")
+
+	var stderr bytes.Buffer
+	p := New(cfg, &stderr)
+	defer p.Close()
+
+	// Start "warm" and "a" (reaches maxRunningServers=2).
+	if _, err := p.Call(context.Background(), "warm", "tools/call", map[string]any{"name": "echo"}); err != nil {
+		t.Fatalf("call warm: %v", err)
+	}
+	if _, err := p.Call(context.Background(), "a", "tools/call", map[string]any{"name": "echo"}); err != nil {
+		t.Fatalf("call a: %v", err)
+	}
+
+	// Calling "b" must evict "a" (LRU non-keepWarm), keeping "warm" alive.
+	if _, err := p.Call(context.Background(), "b", "tools/call", map[string]any{"name": "echo"}); err != nil {
+		t.Fatalf("call b: %v", err)
+	}
+
+	for _, st := range p.Stats() {
+		switch st.Name {
+		case "warm":
+			if st.State != StateRunning {
+				t.Fatalf("expected keepWarm server to stay running, got %+v", st)
+			}
+		case "a":
+			if st.State != StateStopped || st.LRUEvictions != 1 {
+				t.Fatalf("expected server a LRU-evicted, got %+v", st)
+			}
+		case "b":
+			if st.State != StateRunning {
+				t.Fatalf("expected server b running, got %+v", st)
+			}
+		}
+	}
+
+	// Wait past idleTimeout: "b" should be reaped, while "warm" remains running!
+	time.Sleep(250 * time.Millisecond)
+	for _, st := range p.Stats() {
+		if st.Name == "warm" && st.State != StateRunning {
+			t.Fatalf("expected keepWarm server exempt from idle reaper, got %+v", st)
+		}
+		if st.Name == "b" && st.State != StateStopped {
+			t.Fatalf("expected non-keepWarm server b reaped, got %+v", st)
+		}
+	}
+
+	// Verify MaxConcurrent=1 serializes concurrent calls on "b" without failing.
+	var completed atomic.Int32
+	var wg sync.WaitGroup
+	for i := 0; i < 3; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, err := p.Call(context.Background(), "b", "tools/call", map[string]any{"name": "slow"}); err != nil {
+				t.Errorf("serialized call failed: %v", err)
+			} else {
+				completed.Add(1)
+			}
+		}()
+	}
+	wg.Wait()
+	if completed.Load() != 3 {
+		t.Fatalf("expected all 3 serialized calls to succeed, got %d", completed.Load())
+	}
+}
+
+func TestPoolReloadConfig(t *testing.T) {
+	cfg1 := &config.Config{
+		IdleTimeout:    config.Duration{Duration: 30 * time.Second},
+		StartupTimeout: config.Duration{Duration: 10 * time.Second},
+		CallTimeout:    config.Duration{Duration: 10 * time.Second},
+		ReapInterval:   config.Duration{Duration: 5 * time.Second},
+		Servers: map[string]config.ServerConfig{
+			"keep":   mockServerCfg("v1"),
+			"change": mockServerCfg("v1"),
+			"drop":   mockServerCfg("v1"),
+		},
+	}
+	cfg1.ApplyDefaults("")
+
+	var stderr bytes.Buffer
+	p := New(cfg1, &stderr)
+	defer p.Close()
+
+	for _, name := range []string{"keep", "change", "drop"} {
+		if _, err := p.Call(context.Background(), name, "tools/call", map[string]any{"name": "echo"}); err != nil {
+			t.Fatalf("warmup %s: %v", name, err)
+		}
+	}
+
+	cfg2 := &config.Config{
+		IdleTimeout:    config.Duration{Duration: 30 * time.Second},
+		StartupTimeout: config.Duration{Duration: 10 * time.Second},
+		CallTimeout:    config.Duration{Duration: 10 * time.Second},
+		ReapInterval:   config.Duration{Duration: 5 * time.Second},
+		Servers: map[string]config.ServerConfig{
+			"keep":   mockServerCfg("v1"), // identical launch spec -> stays running!
+			"change": mockServerCfg("v2"), // env changed -> restarted on next call
+			"added":  mockServerCfg("new"),
+		},
+	}
+	cfg2.ApplyDefaults("")
+
+	added, updated, removed := p.Reload(cfg2)
+	if len(added) != 1 || added[0] != "added" || len(updated) != 1 || updated[0] != "change" || len(removed) != 1 || removed[0] != "drop" {
+		t.Fatalf("unexpected reload diff: added=%v updated=%v removed=%v", added, updated, removed)
+	}
+
+	for _, st := range p.Stats() {
+		if st.Name == "keep" && (st.State != StateRunning || st.ColdStarts != 1) {
+			t.Fatalf("expected unchanged server 'keep' to stay warm, got %+v", st)
+		}
+		if st.Name == "change" && st.State != StateStopped {
+			t.Fatalf("expected reconfigured server 'change' to be stopped, got %+v", st)
+		}
+	}
+
+	raw, err := p.Call(context.Background(), "change", "tools/call", map[string]any{"name": "echo"})
+	if err != nil || !bytes.Contains(raw, []byte("ok:echo:v2")) {
+		t.Fatalf("expected updated env v2 after reload, got raw=%s err=%v", raw, err)
 	}
 }
 
@@ -209,7 +353,6 @@ func TestPoolStopIfIdlePreservesInFlightCall(t *testing.T) {
 	p := New(cfg, &stderr)
 	defer p.Close()
 
-	// Warm up server first.
 	if _, err := p.Call(context.Background(), "mock", "tools/call", map[string]any{"name": "echo"}); err != nil {
 		t.Fatalf("warmup failed: %v", err)
 	}
@@ -221,16 +364,148 @@ func TestPoolStopIfIdlePreservesInFlightCall(t *testing.T) {
 	}()
 
 	time.Sleep(60 * time.Millisecond)
-	p.StopIfIdle("mock") // Must NOT kill the in-flight slow call.
+	p.StopIfIdle("mock")
 
 	if err := <-errCh; err != nil {
 		t.Fatalf("StopIfIdle killed an in-flight call: %v", err)
 	}
 
-	// Now idle -> StopIfIdle should stop it.
 	p.StopIfIdle("mock")
 	st := p.Stats()
 	if st[0].State != StateStopped {
 		t.Fatalf("expected stopped after idle StopIfIdle, got %+v", st[0])
+	}
+}
+
+func TestPoolConcurrentColdStartsRespectMaxRunning(t *testing.T) {
+	cfg := &config.Config{
+		IdleTimeout:       config.Duration{Duration: 30 * time.Second},
+		StartupTimeout:    config.Duration{Duration: 10 * time.Second},
+		CallTimeout:       config.Duration{Duration: 10 * time.Second},
+		ReapInterval:      config.Duration{Duration: 5 * time.Second},
+		MaxRunningServers: 1,
+		Servers: map[string]config.ServerConfig{
+			"s1": mockServerCfg("1"),
+			"s2": mockServerCfg("2"),
+			"s3": mockServerCfg("3"),
+		},
+	}
+	cfg.ApplyDefaults("")
+
+	var stderr bytes.Buffer
+	p := New(cfg, &stderr)
+	defer p.Close()
+
+	var wg sync.WaitGroup
+	for _, name := range []string{"s1", "s2", "s3"} {
+		wg.Add(1)
+		go func(srv string) {
+			defer wg.Done()
+			_, _ = p.Call(context.Background(), srv, "tools/call", map[string]any{"name": "echo"})
+		}(name)
+	}
+	wg.Wait()
+
+	running := 0
+	for _, st := range p.Stats() {
+		if st.State == StateRunning {
+			running++
+		}
+	}
+	if running > 1 {
+		t.Fatalf("expected at most 1 running server under maxRunningServers=1, got %d", running)
+	}
+}
+
+func TestPoolCircuitBreakerOpenHalfOpenAndRecover(t *testing.T) {
+	srv := mockServerCfg("cb")
+	srv.CircuitThreshold = 2
+	srv.CircuitCooldown = config.Duration{Duration: 150 * time.Millisecond}
+
+	cfg := &config.Config{
+		IdleTimeout:    config.Duration{Duration: 30 * time.Second},
+		StartupTimeout: config.Duration{Duration: 10 * time.Second},
+		CallTimeout:    config.Duration{Duration: 10 * time.Second},
+		ReapInterval:   config.Duration{Duration: 5 * time.Second},
+		Servers: map[string]config.ServerConfig{
+			"cb": srv,
+		},
+	}
+	cfg.ApplyDefaults("")
+
+	var stderr bytes.Buffer
+	p := New(cfg, &stderr)
+	defer p.Close()
+
+	// 2 consecutive crashes trip the breaker.
+	for i := 0; i < 2; i++ {
+		if _, err := p.Call(context.Background(), "cb", "tools/call", map[string]any{"name": "crash"}); err == nil {
+			t.Fatalf("expected crash %d to fail", i+1)
+		}
+	}
+
+	st := p.Stats()
+	if st[0].CircuitState != CircuitOpen || st[0].CircuitTrips != 1 {
+		t.Fatalf("expected circuit open with 1 trip, got %+v", st[0])
+	}
+	startsBefore := st[0].ColdStarts
+
+	// Immediate call must fail fast without triggering a cold start.
+	_, err := p.Call(context.Background(), "cb", "tools/call", map[string]any{"name": "echo"})
+	if err == nil || !bytes.Contains([]byte(err.Error()), []byte("circuit breaker open")) {
+		t.Fatalf("expected fast-fail circuit breaker open error, got: %v", err)
+	}
+	if p.Stats()[0].ColdStarts != startsBefore {
+		t.Fatalf("open circuit unexpectedly cold-started server")
+	}
+
+	// Wait for cooldown -> Half-Open probe succeeds -> Circuit closes cleanly.
+	time.Sleep(180 * time.Millisecond)
+	if _, err := p.Call(context.Background(), "cb", "tools/call", map[string]any{"name": "echo"}); err != nil {
+		t.Fatalf("expected half-open probe to succeed, got: %v", err)
+	}
+	st = p.Stats()
+	if st[0].CircuitState != CircuitClosed {
+		t.Fatalf("expected circuit closed after successful probe, got %+v", st[0])
+	}
+}
+
+func TestPoolIntentionalStopDoesNotTripCircuitBreaker(t *testing.T) {
+	srv := mockServerCfg("stopcb")
+	srv.CircuitThreshold = 1
+	srv.CircuitCooldown = config.Duration{Duration: 5 * time.Second}
+
+	cfg := &config.Config{
+		IdleTimeout:    config.Duration{Duration: 30 * time.Second},
+		StartupTimeout: config.Duration{Duration: 10 * time.Second},
+		CallTimeout:    config.Duration{Duration: 10 * time.Second},
+		ReapInterval:   config.Duration{Duration: 5 * time.Second},
+		Servers: map[string]config.ServerConfig{
+			"stopcb": srv,
+		},
+	}
+	cfg.ApplyDefaults("")
+
+	var stderr bytes.Buffer
+	p := New(cfg, &stderr)
+	defer p.Close()
+
+	if _, err := p.Call(context.Background(), "stopcb", "tools/call", map[string]any{"name": "echo"}); err != nil {
+		t.Fatalf("warmup failed: %v", err)
+	}
+
+	done := make(chan error, 1)
+	go func() {
+		_, err := p.Call(context.Background(), "stopcb", "tools/call", map[string]any{"name": "slow"})
+		done <- err
+	}()
+
+	time.Sleep(50 * time.Millisecond)
+	p.StopServer("stopcb")
+	<-done
+
+	st := p.Stats()[0]
+	if st.CircuitState != CircuitClosed || st.CircuitTrips != 0 {
+		t.Fatalf("intentional StopServer must not trip circuit breaker, got %+v", st)
 	}
 }

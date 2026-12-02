@@ -10,19 +10,22 @@ import (
 )
 
 const (
-	createNoWindow                   = 0x08000000
-	processTerminate                 = 0x0001
-	processSetQuota                  = 0x0100
-	jobObjectExtendedLimitInfoClass  = 9
-	jobObjectLimitKillOnJobClose     = 0x00002000
+	createNoWindow                  = 0x08000000
+	processTerminate                = 0x0001
+	processSetQuota                 = 0x0100
+	processQueryLimitedInformation  = 0x1000
+	jobObjectExtendedLimitInfoClass = 9
+	jobObjectLimitKillOnJobClose    = 0x00002000
 )
 
 var (
 	kernel32                 = syscall.NewLazyDLL("kernel32.dll")
+	psapiDLL                 = syscall.NewLazyDLL("psapi.dll")
 	procCreateJobObjectW     = kernel32.NewProc("CreateJobObjectW")
 	procSetInfoJobObject     = kernel32.NewProc("SetInformationJobObject")
 	procAssignProcessToJob   = kernel32.NewProc("AssignProcessToJobObject")
 	procTerminateJobObject   = kernel32.NewProc("TerminateJobObject")
+	procGetProcessMemoryInfo = psapiDLL.NewProc("GetProcessMemoryInfo")
 )
 
 type jobObjectBasicLimitInfo struct {
@@ -53,6 +56,19 @@ type jobObjectExtendedLimitInfo struct {
 	JobMemoryLimit        uintptr
 	PeakProcessMemoryUsed uintptr
 	PeakJobMemoryUsed     uintptr
+}
+
+type processMemoryCounters struct {
+	CB                         uint32
+	PageFaultCount             uint32
+	PeakWorkingSetSize         uintptr
+	WorkingSetSize             uintptr
+	QuotaPeakPagedPoolUsage    uintptr
+	QuotaPagedPoolUsage        uintptr
+	QuotaPeakNonPagedPoolUsage uintptr
+	QuotaNonPagedPoolUsage     uintptr
+	PagefileUsage              uintptr
+	PeakPagefileUsage          uintptr
 }
 
 type procControl struct {
@@ -122,6 +138,29 @@ func (c *procControl) killTree(cmd *exec.Cmd, reaped bool) {
 	if err := tk.Run(); err != nil {
 		_ = cmd.Process.Kill()
 	}
+}
+
+func (c *procControl) memoryBytes(cmd *exec.Cmd) uint64 {
+	if cmd == nil || cmd.Process == nil {
+		return 0
+	}
+	hProc, err := syscall.OpenProcess(processQueryLimitedInformation, false, uint32(cmd.Process.Pid))
+	if err != nil {
+		return 0
+	}
+	defer syscall.CloseHandle(hProc)
+
+	var pmc processMemoryCounters
+	pmc.CB = uint32(unsafe.Sizeof(pmc))
+	r1, _, _ := procGetProcessMemoryInfo.Call(
+		uintptr(hProc),
+		uintptr(unsafe.Pointer(&pmc)),
+		uintptr(pmc.CB),
+	)
+	if r1 == 0 {
+		return 0
+	}
+	return uint64(pmc.WorkingSetSize)
 }
 
 func (c *procControl) close() {

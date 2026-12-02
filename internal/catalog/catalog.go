@@ -5,6 +5,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"os"
 	"path/filepath"
 	"sort"
@@ -51,7 +52,7 @@ type TokenStats struct {
 	SavedPercent       float64 `json:"saved_percent"`
 }
 
-// Catalog manages the local tool index, keyword search, and token savings estimation.
+// Catalog manages the local tool index, IDF-weighted keyword search, and token savings estimation.
 type Catalog struct {
 	mu          sync.RWMutex
 	saveMu      sync.Mutex
@@ -83,6 +84,22 @@ func New(cachePath string, serverTags map[string][]string, metaToolsBytes int, s
 	return c
 }
 
+// SetServerTags updates server tag metadata (used during hot-reload).
+func (c *Catalog) SetServerTags(tags map[string][]string) {
+	c.mu.Lock()
+	c.serverTags = tags
+	c.mu.Unlock()
+}
+
+// SetCachePath updates the disk cache target path (used during hot-reload).
+func (c *Catalog) SetCachePath(cachePath string) {
+	c.saveMu.Lock()
+	defer c.saveMu.Unlock()
+	c.mu.Lock()
+	c.cachePath = cachePath
+	c.mu.Unlock()
+}
+
 // Load reads cached tool definitions from disk if present.
 func (c *Catalog) Load() error {
 	if c.cachePath == "" {
@@ -105,12 +122,21 @@ func (c *Catalog) Load() error {
 }
 
 // Prune removes removed/disabled servers and policy-blocked tools from the in-memory index.
-func (c *Catalog) Prune(serverAllowed func(server string) bool, toolAllowed func(server, tool string) bool) {
+// Returns true if any cached server or tool entry was removed.
+func (c *Catalog) Prune(serverAllowed func(server string) bool, toolAllowed func(server, tool string) bool) bool {
 	c.mu.Lock()
 	defer c.mu.Unlock()
+	changed := false
 	for srv, sc := range c.servers {
 		if serverAllowed != nil && !serverAllowed(srv) {
 			delete(c.servers, srv)
+			prefix := srv + "\x00"
+			for k := range c.loadedTools {
+				if strings.HasPrefix(k, prefix) {
+					delete(c.loadedTools, k)
+				}
+			}
+			changed = true
 			continue
 		}
 		if toolAllowed != nil {
@@ -118,12 +144,16 @@ func (c *Catalog) Prune(serverAllowed func(server string) bool, toolAllowed func
 			for _, t := range sc.Tools {
 				if toolAllowed(srv, t.Name) {
 					filtered = append(filtered, t)
+				} else {
+					delete(c.loadedTools, srv+"\x00"+t.Name)
+					changed = true
 				}
 			}
 			sc.Tools = filtered
 			c.servers[srv] = sc
 		}
 	}
+	return changed
 }
 
 // Save writes the current tool cache atomically to disk.
@@ -176,6 +206,23 @@ func (c *Catalog) Save() error {
 	return nil
 }
 
+// RemoveServer deletes a server's cached tools from memory (caller saves if needed).
+func (c *Catalog) RemoveServer(server string) bool {
+	c.mu.Lock()
+	defer c.mu.Unlock()
+	if _, ok := c.servers[server]; !ok {
+		return false
+	}
+	delete(c.servers, server)
+	prefix := server + "\x00"
+	for k := range c.loadedTools {
+		if strings.HasPrefix(k, prefix) {
+			delete(c.loadedTools, k)
+		}
+	}
+	return true
+}
+
 // UpdateServer replaces the cached tools for a server and persists to disk.
 func (c *Catalog) UpdateServer(server string, tools []Tool) error {
 	cloned := make([]Tool, len(tools))
@@ -213,15 +260,67 @@ func (c *Catalog) ToolCount(server string) int {
 	return len(c.servers[server].Tools)
 }
 
-// Search performs AND-matched keyword scoring across cached tools.
+// GetTool returns a cached tool definition by server and tool name, if present.
+func (c *Catalog) GetTool(server, name string) (Tool, bool) {
+	c.mu.RLock()
+	defer c.mu.RUnlock()
+	sc, ok := c.servers[server]
+	if !ok {
+		return Tool{}, false
+	}
+	for _, t := range sc.Tools {
+		if t.Name == name {
+			return t, true
+		}
+	}
+	return Tool{}, false
+}
+
+// Search performs strict-AND keyword scoring with IDF weighting across cached tools.
 func (c *Catalog) Search(query, serverFilter string, includeSchema bool, limit int) []SearchResult {
 	if limit <= 0 {
 		limit = 20
 	}
 	exactQuery := strings.ToLower(strings.TrimSpace(query))
-	tokens := tokenize(exactQuery)
+	tokens := uniqueTokens(tokenize(exactQuery))
 
 	c.mu.RLock()
+	// Compute inverse document frequency weights across candidate tools so rare, specific terms rank higher.
+	var totalDocs int
+	docFreq := make(map[string]int, len(tokens))
+	for srvName, sc := range c.servers {
+		if serverFilter != "" && srvName != serverFilter {
+			continue
+		}
+		tags := strings.ToLower(strings.Join(c.serverTags[srvName], " "))
+		for _, t := range sc.Tools {
+			totalDocs++
+			if len(tokens) == 0 {
+				continue
+			}
+			hay := strings.ToLower(t.Name + " " + t.Description + " " + srvName + " " + tags)
+			for _, tok := range tokens {
+				if strings.Contains(hay, tok) {
+					docFreq[tok]++
+				}
+			}
+		}
+	}
+
+	idf := make(map[string]float64, len(tokens))
+	for _, tok := range tokens {
+		df := docFreq[tok]
+		// Smooth BM25-style IDF clamped to [1.0, 2.5].
+		w := 1.0
+		if totalDocs > 0 && df > 0 {
+			w = 1.0 + math.Log(float64(totalDocs+1)/float64(df+1))
+			if w > 2.5 {
+				w = 2.5
+			}
+		}
+		idf[tok] = w
+	}
+
 	results := make([]SearchResult, 0)
 	for srvName, sc := range c.servers {
 		if serverFilter != "" && srvName != serverFilter {
@@ -229,7 +328,7 @@ func (c *Catalog) Search(query, serverFilter string, includeSchema bool, limit i
 		}
 		tags := strings.ToLower(strings.Join(c.serverTags[srvName], " "))
 		for _, t := range sc.Tools {
-			score := scoreTool(t, tags, exactQuery, tokens)
+			score := scoreTool(t, tags, exactQuery, tokens, idf)
 			if len(tokens) > 0 && score == 0 {
 				continue
 			}
@@ -324,7 +423,22 @@ func tokenize(q string) []string {
 	})
 }
 
-func scoreTool(t Tool, serverTags, exactQuery string, tokens []string) int {
+func uniqueTokens(tokens []string) []string {
+	if len(tokens) <= 1 {
+		return tokens
+	}
+	seen := make(map[string]struct{}, len(tokens))
+	out := make([]string, 0, len(tokens))
+	for _, tok := range tokens {
+		if _, ok := seen[tok]; !ok {
+			seen[tok] = struct{}{}
+			out = append(out, tok)
+		}
+	}
+	return out
+}
+
+func scoreTool(t Tool, serverTags, exactQuery string, tokens []string, idf map[string]float64) int {
 	if len(tokens) == 0 {
 		return 1
 	}
@@ -332,35 +446,35 @@ func scoreTool(t Tool, serverTags, exactQuery string, tokens []string) int {
 	desc := strings.ToLower(t.Description)
 	srv := strings.ToLower(t.Server)
 
-	score := 0
+	rawScore := 0.0
 	if exactQuery != "" && name == exactQuery {
-		score += 30
+		rawScore += 30
 	}
 
 	matchedTokens := 0
 	for _, tok := range tokens {
-		tokMatched := false
+		w := idf[tok]
+		if w <= 0 {
+			w = 1.0
+		}
+		tokScore := 0.0
 		switch {
 		case name == tok:
-			score += 20
-			tokMatched = true
+			tokScore += 20
 		case strings.HasPrefix(name, tok):
-			score += 14
-			tokMatched = true
+			tokScore += 14
 		case strings.Contains(name, tok):
-			score += 10
-			tokMatched = true
+			tokScore += 10
 		}
 		if strings.Contains(desc, tok) {
-			score += 4
-			tokMatched = true
+			tokScore += 4
 		}
 		if strings.Contains(srv, tok) || strings.Contains(serverTags, tok) {
-			score += 3
-			tokMatched = true
+			tokScore += 3
 		}
-		if tokMatched {
+		if tokScore > 0 {
 			matchedTokens++
+			rawScore += tokScore * w
 		}
 	}
 
@@ -369,7 +483,7 @@ func scoreTool(t Tool, serverTags, exactQuery string, tokens []string) int {
 		return 0
 	}
 	if len(tokens) > 1 {
-		score += 15
+		rawScore += 15
 	}
-	return score
+	return int(math.Round(rawScore))
 }

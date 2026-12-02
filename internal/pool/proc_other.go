@@ -1,9 +1,11 @@
-//go:build !windows
+//go:build !linux && !windows
 
 package pool
 
 import (
 	"os/exec"
+	"strconv"
+	"strings"
 	"syscall"
 )
 
@@ -24,7 +26,6 @@ func initProcControl(cmd *exec.Cmd) *procControl {
 
 func (c *procControl) killTree(cmd *exec.Cmd, reaped bool) {
 	if c != nil && c.pgid > 0 {
-		// Kill the entire process group (-pgid), catching live grandchildren even if parent exited.
 		if err := syscall.Kill(-c.pgid, syscall.SIGKILL); err == nil {
 			return
 		}
@@ -32,6 +33,21 @@ func (c *procControl) killTree(cmd *exec.Cmd, reaped bool) {
 	if !reaped && cmd != nil && cmd.Process != nil {
 		_ = cmd.Process.Kill()
 	}
+}
+
+func (c *procControl) memoryBytes(cmd *exec.Cmd) uint64 {
+	if cmd == nil || cmd.Process == nil {
+		return 0
+	}
+	out, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(cmd.Process.Pid)).Output()
+	if err != nil {
+		return 0
+	}
+	kb, err := strconv.ParseUint(strings.TrimSpace(string(out)), 10, 64)
+	if err != nil {
+		return 0
+	}
+	return kb * 1024
 }
 
 func (c *procControl) close() {}

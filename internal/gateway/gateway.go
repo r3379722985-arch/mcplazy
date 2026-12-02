@@ -8,16 +8,18 @@ import (
 	"fmt"
 	"io"
 	"sync"
+	"time"
 
 	"github.com/r3379722985-arch/mcplazy/internal/catalog"
 	"github.com/r3379722985-arch/mcplazy/internal/config"
+	"github.com/r3379722985-arch/mcplazy/internal/guard"
 	"github.com/r3379722985-arch/mcplazy/internal/jsonrpc"
 	"github.com/r3379722985-arch/mcplazy/internal/pool"
 )
 
 const (
 	ServerName      = "mcplazy"
-	ServerVersion   = "0.2.3"
+	ServerVersion   = "0.4.3"
 	ProtocolVersion = "2024-11-05"
 	maxListPages    = 100
 )
@@ -36,7 +38,7 @@ var metaTools = []metaToolDef{
 	},
 	{
 		Name:        "search_tools",
-		Description: "Search cached tools across MCP servers by keyword. Set include_schema=true to retrieve full inputSchema on demand.",
+		Description: "Search cached tools across MCP servers by keyword (strict multi-term AND match). Set include_schema=true to retrieve full inputSchema on demand.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"query":{"type":"string","description":"Search keywords (empty lists all cached tools)"},"server":{"type":"string","description":"Optional server name filter"},"include_schema":{"type":"boolean","description":"Include full inputSchema in results"},"refresh":{"type":"boolean","description":"Force cold-start and refresh tool list from downstream server(s)"},"limit":{"type":"integer","description":"Max results to return (default 20)"}},"additionalProperties":false}`),
 	},
 	{
@@ -50,26 +52,38 @@ var metaTools = []metaToolDef{
 		InputSchema: json.RawMessage(`{"type":"object","properties":{"server":{"type":"string","description":"Target MCP server name, or \"*\" to stop all running servers"}},"required":["server"],"additionalProperties":false}`),
 	},
 	{
+		Name:        "reload_config",
+		Description: "Hot-reload configuration from disk without restarting the gateway, updating server policies and stopping removed or changed servers.",
+		InputSchema: json.RawMessage(`{"type":"object","properties":{"path":{"type":"string","description":"Optional config path override (defaults to startup -config path)"}},"additionalProperties":false}`),
+	},
+	{
 		Name:        "gateway_stats",
-		Description: "Return downstream process states, cold-start/reap counters, and estimated context tokens saved.",
+		Description: "Return downstream process states, RSS memory usage, cold-start/reap counters, and estimated context tokens saved.",
 		InputSchema: json.RawMessage(`{"type":"object","properties":{},"additionalProperties":false}`),
 	},
 }
 
 // Gateway serves the upstream MCP stdio protocol and routes calls to the lazy process pool.
 type Gateway struct {
+	reloadMu sync.Mutex
+	cfgMu    sync.RWMutex
+	cfgPath string
 	cfg     *config.Config
 	pool    *pool.Pool
 	catalog *catalog.Catalog
+	guard   *guard.Tracker
+	loops   *guard.LoopDetector
 }
 
 // New constructs a Gateway with its process pool and tool catalog.
 func New(cfg *config.Config, stderrSink io.Writer) *Gateway {
+	return NewWithConfigPath(cfg, "", stderrSink)
+}
+
+// NewWithConfigPath constructs a Gateway and remembers the config path for runtime hot-reloading.
+func NewWithConfigPath(cfg *config.Config, cfgPath string, stderrSink io.Writer) *Gateway {
 	metaBytes, _ := json.Marshal(metaTools)
-	tags := make(map[string][]string, len(cfg.Servers))
-	for name, sc := range cfg.Servers {
-		tags[name] = sc.Tags
-	}
+	tags := extractTags(cfg)
 	cat := catalog.New(cfg.CachePath, tags, len(metaBytes), stderrSink)
 	cat.Prune(
 		func(server string) bool {
@@ -82,10 +96,34 @@ func New(cfg *config.Config, stderrSink io.Writer) *Gateway {
 		},
 	)
 	return &Gateway{
+		cfgPath: cfgPath,
 		cfg:     cfg,
 		pool:    pool.New(cfg, stderrSink),
 		catalog: cat,
+		guard:   &guard.Tracker{},
+		loops:   guard.NewLoopDetector(),
 	}
+}
+
+func extractTags(cfg *config.Config) map[string][]string {
+	tags := make(map[string][]string, len(cfg.Servers))
+	for name, sc := range cfg.Servers {
+		tags[name] = sc.Tags
+	}
+	return tags
+}
+
+func (g *Gateway) getServerConfig(name string) (config.ServerConfig, string, bool) {
+	g.cfgMu.RLock()
+	defer g.cfgMu.RUnlock()
+	sc, ok := g.cfg.Servers[name]
+	return sc, g.cfg.SpillDir, ok
+}
+
+func (g *Gateway) getLoopConfig() (int, time.Duration) {
+	g.cfgMu.RLock()
+	defer g.cfgMu.RUnlock()
+	return g.cfg.LoopThreshold, g.cfg.LoopWindow.Duration
 }
 
 // Pool exposes the underlying process pool.
@@ -97,6 +135,61 @@ func (g *Gateway) Catalog() *catalog.Catalog { return g.catalog }
 // Close shuts down all downstream processes cleanly.
 func (g *Gateway) Close() {
 	g.pool.Close()
+}
+
+// ReloadConfig reloads configuration from disk and hot-applies changes to pool and catalog.
+func (g *Gateway) ReloadConfig(overridePath string) (added, updated, removed []string, err error) {
+	g.reloadMu.Lock()
+	defer g.reloadMu.Unlock()
+
+	g.cfgMu.RLock()
+	target := g.cfgPath
+	g.cfgMu.RUnlock()
+	if overridePath != "" {
+		target = overridePath
+	}
+	if target == "" {
+		return nil, nil, nil, errors.New("no config path configured for reload")
+	}
+
+	newCfg, err := config.Load(target)
+	if err != nil {
+		return nil, nil, nil, err
+	}
+
+	g.cfgMu.Lock()
+	g.cfg = newCfg
+	if overridePath != "" {
+		g.cfgPath = overridePath
+	}
+	g.cfgMu.Unlock()
+
+	added, updated, removed = g.pool.Reload(newCfg)
+	g.loops.Reset()
+
+	g.catalog.SetCachePath(newCfg.CachePath)
+	g.catalog.SetServerTags(extractTags(newCfg))
+	changed := g.catalog.Prune(
+		func(server string) bool {
+			sc, ok := newCfg.Servers[server]
+			return ok && !sc.Disabled
+		},
+		func(server, tool string) bool {
+			sc, ok := newCfg.Servers[server]
+			return ok && !sc.Disabled && sc.IsToolAllowed(tool)
+		},
+	)
+	// Invalidate cached schemas for reconfigured servers so updated binaries are re-discovered cleanly.
+	for _, srv := range updated {
+		if g.catalog.RemoveServer(srv) {
+			changed = true
+		}
+	}
+	if changed {
+		_ = g.catalog.Save()
+	}
+
+	return added, updated, removed, nil
 }
 
 // SyncAll cold-starts each enabled server once, caches its tools/list, and immediately stops it.
@@ -254,6 +347,8 @@ func (g *Gateway) handleToolCall(ctx context.Context, msg *jsonrpc.Message) *jso
 		return g.toolInvokeTool(ctx, msg.ID, p.Arguments)
 	case "stop_server":
 		return g.toolStopServer(msg.ID, p.Arguments)
+	case "reload_config":
+		return g.toolReloadConfig(msg.ID, p.Arguments)
 	case "gateway_stats":
 		return g.toolGatewayStats(msg.ID)
 	default:
@@ -264,21 +359,25 @@ func (g *Gateway) handleToolCall(ctx context.Context, msg *jsonrpc.Message) *jso
 func (g *Gateway) toolListServers(id json.RawMessage) *jsonrpc.Message {
 	stats := g.pool.Stats()
 	type item struct {
-		Name        string           `json:"name"`
-		Description string           `json:"description,omitempty"`
-		Tags        []string         `json:"tags,omitempty"`
-		State       pool.ServerState `json:"state"`
-		CachedTools int              `json:"cached_tools"`
+		Name         string            `json:"name"`
+		Description  string            `json:"description,omitempty"`
+		Tags         []string          `json:"tags,omitempty"`
+		State        pool.ServerState  `json:"state"`
+		CircuitState pool.CircuitState `json:"circuit_state"`
+		KeepWarm     bool              `json:"keep_warm,omitempty"`
+		CachedTools  int               `json:"cached_tools"`
 	}
 	items := make([]item, 0, len(stats))
 	for _, st := range stats {
-		sc := g.cfg.Servers[st.Name]
+		sc, _, _ := g.getServerConfig(st.Name)
 		items = append(items, item{
-			Name:        st.Name,
-			Description: sc.Description,
-			Tags:        sc.Tags,
-			State:       st.State,
-			CachedTools: g.catalog.ToolCount(st.Name),
+			Name:         st.Name,
+			Description:  sc.Description,
+			Tags:         sc.Tags,
+			State:        st.State,
+			CircuitState: st.CircuitState,
+			KeepWarm:     sc.KeepWarm,
+			CachedTools:  g.catalog.ToolCount(st.Name),
 		})
 	}
 	return textToolResult(id, items, false)
@@ -331,7 +430,7 @@ func (g *Gateway) toolSearchTools(ctx context.Context, id json.RawMessage, rawAr
 			}
 		}
 	} else {
-		// Auto-discover any uncached server once and stop it if still idle to keep 0 idle processes.
+		// Auto-discover any uncached server once and stop non-keepWarm servers if still idle.
 		for _, srv := range g.pool.ServerNames() {
 			if !g.catalog.HasServer(srv) {
 				wasRunning := g.pool.IsRunning(srv)
@@ -360,7 +459,7 @@ func (g *Gateway) toolInvokeTool(ctx context.Context, id json.RawMessage, rawArg
 		return jsonrpc.NewErrorResponse(id, jsonrpc.CodeInvalidParams, "invoke_tool requires both server and tool")
 	}
 
-	sc, ok := g.cfg.Servers[args.Server]
+	sc, spillDir, ok := g.getServerConfig(args.Server)
 	if !ok || sc.Disabled {
 		return textToolResult(id, map[string]string{"error": fmt.Sprintf("unknown or disabled server %q", args.Server)}, true)
 	}
@@ -373,6 +472,22 @@ func (g *Gateway) toolInvokeTool(ctx context.Context, id json.RawMessage, rawArg
 		return jsonrpc.NewErrorResponse(id, jsonrpc.CodeInvalidParams, err.Error())
 	}
 
+	// Zero-cold-start pre-flight validation against cached inputSchema before waking the process.
+	if sc.ValidateArgsEnabled() {
+		if cachedTool, found := g.catalog.GetTool(args.Server, args.Tool); found && len(cachedTool.InputSchema) > 0 {
+			if vErr := guard.ValidateArguments(cachedTool.InputSchema, normalizedArgs); vErr != nil {
+				g.guard.RecordValidationReject()
+				return textToolResult(id, map[string]string{"error": vErr.Error()}, true)
+			}
+		}
+	}
+
+	loopThreshold, loopWindow := g.getLoopConfig()
+	if lErr := g.loops.Check(args.Server, args.Tool, normalizedArgs, loopThreshold, loopWindow); lErr != nil {
+		g.guard.RecordLoopBlock()
+		return textToolResult(id, map[string]string{"error": lErr.Error()}, true)
+	}
+
 	downstreamParams := map[string]any{
 		"name":      args.Tool,
 		"arguments": normalizedArgs,
@@ -381,10 +496,27 @@ func (g *Gateway) toolInvokeTool(ctx context.Context, id json.RawMessage, rawArg
 	if err != nil {
 		return textToolResult(id, map[string]string{"error": err.Error()}, true)
 	}
+
+	maxBytes := sc.MaxResultBytes
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	rep := guard.ProcessOutput(rawResult, guard.OutputOptions{
+		RedactSecrets:  sc.RedactSecretsEnabled(),
+		MaxResultBytes: maxBytes,
+		SpillDir:       spillDir,
+		Server:         args.Server,
+		Tool:           args.Tool,
+	})
+	g.guard.RecordRedactions(rep.Redactions)
+	if rep.Spilled {
+		g.guard.RecordSpill(rep.OriginalBytes)
+	}
+
 	return &jsonrpc.Message{
 		JSONRPC: jsonrpc.Version,
 		ID:      id,
-		Result:  rawResult,
+		Result:  rep.Result,
 	}
 }
 
@@ -428,7 +560,7 @@ func (g *Gateway) toolStopServer(id json.RawMessage, rawArgs json.RawMessage) *j
 		}
 		return textToolResult(id, map[string]any{"stopped": names}, false)
 	}
-	sc, ok := g.cfg.Servers[args.Server]
+	sc, _, ok := g.getServerConfig(args.Server)
 	if !ok || sc.Disabled {
 		return textToolResult(id, map[string]string{"error": fmt.Sprintf("unknown or disabled server %q", args.Server)}, true)
 	}
@@ -436,16 +568,40 @@ func (g *Gateway) toolStopServer(id json.RawMessage, rawArgs json.RawMessage) *j
 	return textToolResult(id, map[string]any{"server": args.Server, "state": pool.StateStopped}, false)
 }
 
+func (g *Gateway) toolReloadConfig(id json.RawMessage, rawArgs json.RawMessage) *jsonrpc.Message {
+	var args struct {
+		Path string `json:"path"`
+	}
+	trimmed := bytes.TrimSpace(rawArgs)
+	if len(trimmed) > 0 && !bytes.Equal(trimmed, []byte("null")) {
+		if err := json.Unmarshal(trimmed, &args); err != nil {
+			return jsonrpc.NewErrorResponse(id, jsonrpc.CodeInvalidParams, "invalid reload_config arguments: "+err.Error())
+		}
+	}
+
+	added, updated, removed, err := g.ReloadConfig(args.Path)
+	if err != nil {
+		return textToolResult(id, map[string]string{"error": err.Error()}, true)
+	}
+	return textToolResult(id, map[string]any{
+		"reloaded": true,
+		"added":    added,
+		"updated":  updated,
+		"removed":  removed,
+	}, false)
+}
+
 func (g *Gateway) toolGatewayStats(id json.RawMessage) *jsonrpc.Message {
 	payload := map[string]any{
 		"servers": g.pool.Stats(),
 		"tokens":  g.catalog.TokenSavings(),
+		"guard":   g.guard.Snapshot(),
 	}
 	return textToolResult(id, payload, false)
 }
 
 func (g *Gateway) refreshServer(ctx context.Context, server string) (int, error) {
-	sc, ok := g.cfg.Servers[server]
+	sc, _, ok := g.getServerConfig(server)
 	if !ok || sc.Disabled {
 		return 0, fmt.Errorf("unknown or disabled server %q", server)
 	}

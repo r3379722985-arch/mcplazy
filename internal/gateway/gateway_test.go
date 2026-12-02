@@ -8,14 +8,14 @@ import (
 	"os"
 	"path/filepath"
 	"strings"
+	"sync"
 	"testing"
-	"time"
 
 	"github.com/r3379722985-arch/mcplazy/internal/config"
 	"github.com/r3379722985-arch/mcplazy/internal/jsonrpc"
 )
 
-// TestHelperProcess is a self-bootstrapped Mock MCP Server supporting paginated tools/list.
+// TestHelperProcess is a self-bootstrapped Mock MCP Server supporting pagination, schema args, secrets, and large output.
 func TestHelperProcess(t *testing.T) {
 	if os.Getenv("GO_WANT_GW_MOCK") != "1" {
 		return
@@ -37,7 +37,7 @@ func TestHelperProcess(t *testing.T) {
 			resp, _ := jsonrpc.NewResponse(msg.ID, map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "gw-mock", "version": "0.2.3"},
+				"serverInfo":      map[string]any{"name": "gw-mock", "version": "0.4.3"},
 			})
 			_ = writer.WriteMessage(resp)
 		case "tools/list":
@@ -53,6 +53,22 @@ func TestHelperProcess(t *testing.T) {
 						{
 							"name":        "ping_tool",
 							"description": "Simple ping tool",
+							"inputSchema": map[string]any{"type": "object"},
+						},
+						{
+							"name":        "strict_tool",
+							"description": "Requires a string name parameter",
+							"inputSchema": map[string]any{
+								"type": "object",
+								"properties": map[string]any{
+									"name": map[string]any{"type": "string", "minLength": 2},
+								},
+								"required": []string{"name"},
+							},
+						},
+						{
+							"name":        "secret_blob",
+							"description": "Returns oversized output containing secrets",
 							"inputSchema": map[string]any{"type": "object"},
 						},
 						{
@@ -82,9 +98,13 @@ func TestHelperProcess(t *testing.T) {
 				Arguments map[string]any `json:"arguments"`
 			}
 			_ = json.Unmarshal(msg.Params, &p)
+			text := "pong"
+			if p.Name == "secret_blob" {
+				text = "leaked=ghp_1234567890abcdefghijklmnop " + strings.Repeat("payload-line-", 200)
+			}
 			resp, _ := jsonrpc.NewResponse(msg.ID, map[string]any{
 				"content": []map[string]any{
-					{"type": "text", "text": "pong"},
+					{"type": "text", "text": text},
 				},
 			})
 			_ = writer.WriteMessage(resp)
@@ -104,27 +124,41 @@ func extractBody(raw json.RawMessage) string {
 	return string(raw)
 }
 
-func TestGatewayEndToEndPaginationPolicyAndStop(t *testing.T) {
-	cfg := &config.Config{
-		CachePath:      filepath.Join(t.TempDir(), "tools_cache.json"),
-		IdleTimeout:    config.Duration{Duration: 30 * time.Second},
-		StartupTimeout: config.Duration{Duration: 10 * time.Second},
-		CallTimeout:    config.Duration{Duration: 10 * time.Second},
-		ReapInterval:   config.Duration{Duration: 1 * time.Second},
-		Servers: map[string]config.ServerConfig{
-			"demo": {
-				Description: "Demo mock server",
-				Command:     os.Args[0],
-				Args:        []string{"-test.run=TestHelperProcess", "--"},
-				Env:         map[string]string{"GO_WANT_GW_MOCK": "1"},
-				DenyTools:   []string{"delete_*"},
+func TestGatewayEndToEndGuardValidationPolicyAndReload(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.json")
+	spillDir := filepath.Join(tmpDir, "spills")
+
+	initialCfg := map[string]any{
+		"cachePath":      "tools_cache.json",
+		"spillDir":       spillDir,
+		"maxResultBytes": 512,
+		"idleTimeout":    "30s",
+		"startupTimeout": "10s",
+		"callTimeout":    "10s",
+		"reapInterval":   "1s",
+		"mcpServers": map[string]any{
+			"demo": map[string]any{
+				"description": "Demo mock server",
+				"command":     os.Args[0],
+				"args":        []string{"-test.run=TestHelperProcess", "--"},
+				"env":         map[string]string{"GO_WANT_GW_MOCK": "1"},
+				"denyTools":   []string{"delete_*"},
 			},
 		},
 	}
-	cfg.ApplyDefaults("")
+	rawCfg, _ := json.MarshalIndent(initialCfg, "", "  ")
+	if err := os.WriteFile(cfgPath, rawCfg, 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load config: %v", err)
+	}
 
 	var stderr bytes.Buffer
-	gw := New(cfg, &stderr)
+	gw := NewWithConfigPath(cfg, cfgPath, &stderr)
 	defer gw.Close()
 
 	inR, inW := io.Pipe()
@@ -143,16 +177,19 @@ func TestGatewayEndToEndPaginationPolicyAndStop(t *testing.T) {
 		forbid  string
 	}{
 		{`{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-03-26"}}`, `"2024-11-05"`, ""},
-		{`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`, `stop_server`, ""},
-		{`{"jsonrpc":"2.0","id":3,"method":"resources/list","params":{}}`, `"resources":[]`, ""},
-		{`{"jsonrpc":"2.0","id":4,"method":"prompts/list","params":{}}`, `"prompts":[]`, ""},
-		// First search_tools without explicit server or refresh auto-discovers uncached servers.
-		{`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"search_tools","arguments":{"query":"page2","include_schema":true}}}`, `page2_tool`, `delete_all`},
+		{`{"jsonrpc":"2.0","id":2,"method":"tools/list","params":{}}`, `reload_config`, ""},
+		{`{"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"search_tools","arguments":{"query":"page2","include_schema":true}}}`, `page2_tool`, `delete_all`},
+		// Server was stopped after auto-discovery; calling strict_tool with missing required arg must reject at 0 cold starts!
+		{`{"jsonrpc":"2.0","id":4,"method":"tools/call","params":{"name":"invoke_tool","arguments":{"server":"demo","tool":"strict_tool","arguments":{}}}}`, `missing required property \"name\"`, ""},
+		// Confirm server is still stopped (cold_starts == 1 from discovery only, validation_rejects == 1).
+		{`{"jsonrpc":"2.0","id":5,"method":"tools/call","params":{"name":"gateway_stats","arguments":{}}}`, `"cold_starts":1`, `"cold_starts":2`},
+		{`{"jsonrpc":"2.0","id":55,"method":"tools/call","params":{"name":"gateway_stats","arguments":{}}}`, `"validation_rejects":1`, ""},
 		{`{"jsonrpc":"2.0","id":6,"method":"tools/call","params":{"name":"invoke_tool","arguments":{"server":"demo","tool":"delete_all","arguments":{}}}}`, `blocked by policy`, ""},
-		// Stringified JSON object arguments should be unwrapped cleanly.
-		{`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"invoke_tool","arguments":{"server":"demo","tool":"ping_tool","arguments":"{\"x\":1}"}}}`, `pong`, ""},
-		{`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"stop_server","arguments":{"server":"demo"}}}`, `"state":"stopped"`, ""},
-		{`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"gateway_stats","arguments":{}}}`, `"state":"stopped"`, ""},
+		// Secret redaction + oversized output spillover to temp file.
+		{`{"jsonrpc":"2.0","id":7,"method":"tools/call","params":{"name":"invoke_tool","arguments":{"server":"demo","tool":"secret_blob","arguments":{}}}}`, `[REDACTED:GITHUB_TOKEN]`, `ghp_1234567890`},
+		{`{"jsonrpc":"2.0","id":8,"method":"tools/call","params":{"name":"invoke_tool","arguments":{"server":"demo","tool":"ping_tool","arguments":"{\"x\":1}"}}}`, `pong`, ""},
+		{`{"jsonrpc":"2.0","id":9,"method":"tools/call","params":{"name":"stop_server","arguments":{"server":"demo"}}}`, `"state":"stopped"`, ""},
+		{`{"jsonrpc":"2.0","id":10,"method":"tools/call","params":{"name":"gateway_stats","arguments":{}}}`, `"output_spills":1`, ""},
 	}
 
 	respReader := jsonrpc.NewReader(outR)
@@ -173,8 +210,74 @@ func TestGatewayEndToEndPaginationPolicyAndStop(t *testing.T) {
 		}
 	}
 
+	// Hot-reload test: block ping_tool via denyTools in config.json without restarting gateway.
+	initialCfg["mcpServers"].(map[string]any)["demo"].(map[string]any)["denyTools"] = []string{"delete_*", "ping_tool"}
+	rawCfg2, _ := json.MarshalIndent(initialCfg, "", "  ")
+	if err := os.WriteFile(cfgPath, rawCfg2, 0o644); err != nil {
+		t.Fatalf("rewrite config: %v", err)
+	}
+
+	if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":11,"method":"tools/call","params":{"name":"reload_config","arguments":{}}}`+"\n"); err != nil {
+		t.Fatalf("write reload req: %v", err)
+	}
+	reloadResp, err := respReader.ReadMessage()
+	if err != nil {
+		t.Fatalf("read reload resp: %v", err)
+	}
+	reloadBody := extractBody(reloadResp.Result)
+	if !strings.Contains(reloadBody, `"reloaded":true`) || strings.Contains(reloadBody, "null") {
+		t.Fatalf("unexpected reload response: %s", reloadResp.Result)
+	}
+
+	if _, err := io.WriteString(inW, `{"jsonrpc":"2.0","id":12,"method":"tools/call","params":{"name":"invoke_tool","arguments":{"server":"demo","tool":"ping_tool","arguments":{}}}}`+"\n"); err != nil {
+		t.Fatalf("write blocked invoke req: %v", err)
+	}
+	blockedResp, err := respReader.ReadMessage()
+	if err != nil {
+		t.Fatalf("read blocked invoke resp: %v", err)
+	}
+	if !strings.Contains(extractBody(blockedResp.Result), "blocked by policy") {
+		t.Fatalf("expected ping_tool blocked after reload_config, got: %s", blockedResp.Result)
+	}
+
 	_ = inW.Close()
 	if err := <-serveDone; err != nil {
 		t.Fatalf("ServeStdio failed: %v", err)
 	}
+}
+
+func TestGatewayConcurrentReloadConfig(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfgPath := filepath.Join(tmpDir, "config.json")
+	rawCfg, _ := json.Marshal(map[string]any{
+		"mcpServers": map[string]any{
+			"demo": map[string]any{
+				"command": os.Args[0],
+				"args":    []string{"-test.run=TestHelperProcess", "--"},
+				"env":     map[string]string{"GO_WANT_GW_MOCK": "1"},
+			},
+		},
+	})
+	if err := os.WriteFile(cfgPath, rawCfg, 0o644); err != nil {
+		t.Fatalf("write config: %v", err)
+	}
+	cfg, err := config.Load(cfgPath)
+	if err != nil {
+		t.Fatalf("Load: %v", err)
+	}
+	var stderr bytes.Buffer
+	gw := NewWithConfigPath(cfg, cfgPath, &stderr)
+	defer gw.Close()
+
+	var wg sync.WaitGroup
+	for i := 0; i < 8; i++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			if _, _, _, err := gw.ReloadConfig(""); err != nil {
+				t.Errorf("concurrent ReloadConfig failed: %v", err)
+			}
+		}()
+	}
+	wg.Wait()
 }

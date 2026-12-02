@@ -35,8 +35,9 @@ type Process struct {
 	writer     *jsonrpc.Writer
 	stderrSink io.Writer
 
-	nextID  atomic.Int64
-	dead    atomic.Bool
+	nextID          atomic.Int64
+	dead            atomic.Bool
+	closedByGateway atomic.Bool
 	mu      sync.Mutex
 	pending map[int64]chan *jsonrpc.Message
 	closed  bool
@@ -56,10 +57,31 @@ type Process struct {
 	exitErr error
 }
 
+func minimalBaseEnv(hostEnv []string) []string {
+	allowed := map[string]bool{
+		"PATH": true, "HOME": true, "USER": true, "LANG": true, "LC_ALL": true,
+		"TMPDIR": true, "TMP": true, "TEMP": true,
+		"SYSTEMROOT": true, "WINDIR": true, "COMSPEC": true, "PATHEXT": true,
+		"USERPROFILE": true, "APPDATA": true, "LOCALAPPDATA": true,
+	}
+	out := make([]string, 0, len(allowed))
+	for _, entry := range hostEnv {
+		if eq := strings.IndexByte(entry, '='); eq > 0 {
+			if allowed[strings.ToUpper(entry[:eq])] {
+				out = append(out, entry)
+			}
+		}
+	}
+	return out
+}
+
 // mergeEnv merges overrides onto base environment variables without duplicate keys.
-func mergeEnv(base []string, overrides map[string]string) []string {
-	if len(overrides) == 0 {
+func mergeEnv(base []string, overrides map[string]string, inheritAll bool) []string {
+	if inheritAll && len(overrides) == 0 {
 		return nil
+	}
+	if !inheritAll {
+		base = minimalBaseEnv(base)
 	}
 	norm := func(k string) string {
 		if runtime.GOOS == "windows" {
@@ -102,7 +124,7 @@ func StartProcess(ctx context.Context, name string, cfg config.ServerConfig, std
 	if cfg.Dir != "" {
 		cmd.Dir = cfg.Dir
 	}
-	if merged := mergeEnv(os.Environ(), cfg.Env); merged != nil {
+	if merged := mergeEnv(os.Environ(), cfg.Env, cfg.InheritEnvEnabled()); merged != nil {
 		cmd.Env = merged
 	}
 
@@ -168,7 +190,7 @@ func StartProcess(ctx context.Context, name string, cfg config.ServerConfig, std
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "mcplazy",
-			"version": "0.2.3",
+			"version": "0.4.3",
 		},
 	}
 	if _, err := p.Call(initCtx, "initialize", initParams); err != nil {
@@ -405,10 +427,29 @@ func (p *Process) Alive() bool {
 	return !p.dead.Load()
 }
 
+// ClosedByGateway reports whether Close() was explicitly initiated by the gateway.
+func (p *Process) ClosedByGateway() bool {
+	return p.closedByGateway.Load()
+}
+
+// MemoryBytes returns the current resident memory footprint (RSS / Working Set) in bytes, or 0 if unavailable.
+func (p *Process) MemoryBytes() uint64 {
+	if p.dead.Load() {
+		return 0
+	}
+	p.procMu.Lock()
+	defer p.procMu.Unlock()
+	if p.reaped || p.ctrl == nil {
+		return 0
+	}
+	return p.ctrl.memoryBytes(p.cmd)
+}
+
 // Close gracefully closes stdin and waits briefly before force-killing the entire process tree.
 // It is guaranteed to return within a bounded timeout even if a detached grandchild holds pipes.
 func (p *Process) Close() {
 	p.closeOnce.Do(func() {
+		p.closedByGateway.Store(true)
 		_ = p.stdin.Close()
 		graceTimer := time.NewTimer(gracefulExitWait)
 		select {
