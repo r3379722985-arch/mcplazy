@@ -54,7 +54,7 @@ func main() {
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
 
-	gw := gateway.New(cfg, os.Stderr)
+	gw := gateway.NewWithConfigPath(cfg, *cfgPath, os.Stderr)
 	defer gw.Close()
 
 	if *syncOnly {
@@ -70,6 +70,26 @@ func main() {
 		}
 		return
 	}
+
+	// Support SIGHUP hot-reload on Unix systems.
+	hupCh := make(chan os.Signal, 1)
+	signal.Notify(hupCh, syscall.SIGHUP)
+	defer signal.Stop(hupCh)
+	go func() {
+		for {
+			select {
+			case <-ctx.Done():
+				return
+			case <-hupCh:
+				added, updated, removed, rErr := gw.ReloadConfig("")
+				if rErr != nil {
+					fmt.Fprintf(os.Stderr, "mcplazy reload failed: %v\n", rErr)
+				} else {
+					fmt.Fprintf(os.Stderr, "mcplazy reloaded (added=%v updated=%v removed=%v)\n", added, updated, removed)
+				}
+			}
+		}
+	}()
 
 	if err := gw.ServeStdio(ctx, os.Stdin, os.Stdout); err != nil && ctx.Err() == nil {
 		fmt.Fprintf(os.Stderr, "mcplazy: %v\n", err)

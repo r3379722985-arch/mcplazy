@@ -7,19 +7,26 @@ import (
 	"time"
 )
 
-func TestLoadDefaultsAndValidation(t *testing.T) {
+func TestLoadDefaultsValidationAndLaunchSpec(t *testing.T) {
 	dir := t.TempDir()
 	cfgPath := filepath.Join(dir, "config.json")
 	content := `{
 		"idleTimeout": "2m",
 		"callTimeout": 45,
 		"startupTimeout": null,
+		"maxRunningServers": 3,
+		"circuitThreshold": 5,
+		"circuitCooldown": "15s",
+		"validateArgs": false,
+		"maxResultBytes": 16384,
 		"mcpServers": {
 			"demo": {
 				"command": "echo",
 				"args": ["hi"],
 				"allowTools": ["read_*", "list_*"],
-				"denyTools": ["read_secret"]
+				"denyTools": ["read_secret"],
+				"keepWarm": true,
+				"maxConcurrent": 2
 			}
 		}
 	}`
@@ -31,6 +38,12 @@ func TestLoadDefaultsAndValidation(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Load failed: %v", err)
 	}
+	if cfg.MaxRunningServers != 3 || cfg.CircuitThreshold != 5 || cfg.MaxResultBytes != 16384 {
+		t.Fatalf("unexpected v0.4 limits: %+v", cfg)
+	}
+	if cfg.Servers["demo"].ValidateArgsEnabled() || !cfg.Servers["demo"].RedactSecretsEnabled() {
+		t.Fatalf("unexpected guard inheritance: validate=%v redact=%v", cfg.Servers["demo"].ValidateArgsEnabled(), cfg.Servers["demo"].RedactSecretsEnabled())
+	}
 	if cfg.IdleTimeout.Duration != 2*time.Minute {
 		t.Fatalf("expected 2m idleTimeout, got %v", cfg.IdleTimeout.Duration)
 	}
@@ -41,6 +54,9 @@ func TestLoadDefaultsAndValidation(t *testing.T) {
 		t.Fatalf("expected 45s callTimeout, got %v", cfg.CallTimeout.Duration)
 	}
 	demo := cfg.Servers["demo"]
+	if !demo.KeepWarm || demo.MaxConcurrent != 2 {
+		t.Fatalf("expected keepWarm=true & maxConcurrent=2, got %+v", demo)
+	}
 	if demo.IdleTimeout.Duration != 2*time.Minute {
 		t.Fatalf("expected inherited server idleTimeout 2m, got %v", demo.IdleTimeout.Duration)
 	}
@@ -57,6 +73,18 @@ func TestLoadDefaultsAndValidation(t *testing.T) {
 	}
 	if demo.IsToolAllowed("write_file") {
 		t.Fatalf("expected write_file to be rejected by allowTools")
+	}
+
+	same := demo
+	same.KeepWarm = false
+	same.DenyTools = nil
+	if !demo.SameLaunchSpec(same) {
+		t.Fatalf("expected SameLaunchSpec true when only policy/keepWarm changed")
+	}
+	diff := demo
+	diff.Args = []string{"bye"}
+	if demo.SameLaunchSpec(diff) {
+		t.Fatalf("expected SameLaunchSpec false when args changed")
 	}
 }
 

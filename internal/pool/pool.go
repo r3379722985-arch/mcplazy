@@ -6,12 +6,14 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math"
 	"sort"
 	"sync"
 	"sync/atomic"
 	"time"
 
 	"github.com/r3379722985-arch/mcplazy/internal/config"
+	"github.com/r3379722985-arch/mcplazy/internal/jsonrpc"
 )
 
 // ErrPoolClosed is returned when calling a pool that has been shut down.
@@ -29,14 +31,21 @@ const (
 
 // ServerStats holds runtime metrics for a single downstream server.
 type ServerStats struct {
-	Name         string      `json:"name"`
-	State        ServerState `json:"state"`
-	InFlight     int         `json:"in_flight"`
-	ColdStarts   int64       `json:"cold_starts"`
-	IdleReaps    int64       `json:"idle_reaps"`
-	Crashes      int64       `json:"crashes"`
-	TotalCalls   int64       `json:"total_calls"`
-	LastActiveAt *time.Time  `json:"last_active_at,omitempty"`
+	Name             string       `json:"name"`
+	State            ServerState  `json:"state"`
+	KeepWarm         bool         `json:"keep_warm,omitempty"`
+	CircuitState     CircuitState `json:"circuit_state"`
+	CircuitTrips     int64        `json:"circuit_trips,omitempty"`
+	CircuitOpenUntil *time.Time   `json:"circuit_open_until,omitempty"`
+	InFlight         int          `json:"in_flight"`
+	ColdStarts       int64        `json:"cold_starts"`
+	IdleReaps        int64        `json:"idle_reaps"`
+	LRUEvictions     int64        `json:"lru_evictions,omitempty"`
+	Crashes          int64        `json:"crashes"`
+	TotalCalls       int64        `json:"total_calls"`
+	MemoryBytes      uint64       `json:"memory_bytes,omitempty"`
+	MemoryMB         float64      `json:"memory_mb,omitempty"`
+	LastActiveAt     *time.Time   `json:"last_active_at,omitempty"`
 }
 
 type syncWriter struct {
@@ -58,18 +67,34 @@ type managedServer struct {
 	state        ServerState
 	proc         *Process
 	waitCh       chan struct{} // always non-nil while state is StateStarting or StateStopping
+	slotCh       chan struct{} // closed and replaced whenever inFlight decrements
 	inFlight     int
 	lastActiveAt time.Time
+	breaker      circuitBreaker
 
-	coldStarts int64
-	idleReaps  int64
-	crashes    int64
-	totalCalls int64
+	coldStarts   int64
+	idleReaps    int64
+	lruEvictions int64
+	crashes      int64
+	totalCalls   int64
 }
 
-// Pool manages lazy cold-start, connection reuse, and idle reaping for downstream MCP servers.
+func newManagedServer(name string, sc config.ServerConfig) *managedServer {
+	return &managedServer{
+		name:    name,
+		cfg:     sc,
+		state:   StateStopped,
+		slotCh:  make(chan struct{}),
+		breaker: newCircuitBreaker(),
+	}
+}
+
+// Pool manages lazy cold-start, connection reuse, circuit breaking, LRU process budgets, and idle reaping.
 type Pool struct {
+	startMu      sync.Mutex // serializes cold-start budget checks & LRU eviction
+	mu           sync.RWMutex
 	servers      map[string]*managedServer
+	maxRunning   int
 	reapInterval time.Duration
 	stderrSink   io.Writer
 
@@ -90,6 +115,7 @@ func New(cfg *config.Config, stderrSink io.Writer) *Pool {
 	baseCtx, baseCancel := context.WithCancel(context.Background())
 	p := &Pool{
 		servers:      make(map[string]*managedServer, len(cfg.Servers)),
+		maxRunning:   cfg.MaxRunningServers,
 		reapInterval: cfg.ReapInterval.Duration,
 		stderrSink:   safeSink,
 		baseCtx:      baseCtx,
@@ -100,19 +126,84 @@ func New(cfg *config.Config, stderrSink io.Writer) *Pool {
 		if sc.Disabled {
 			continue
 		}
-		p.servers[name] = &managedServer{
-			name:  name,
-			cfg:   sc,
-			state: StateStopped,
-		}
+		p.servers[name] = newManagedServer(name, sc)
 	}
 	p.wg.Add(1)
 	go p.reaperLoop()
 	return p
 }
 
+// Reload applies updated server definitions without restarting the gateway.
+// Unchanged servers preserve running connections; removed/disabled/reconfigured servers are stopped.
+func (p *Pool) Reload(cfg *config.Config) (added, updated, removed []string) {
+	added = make([]string, 0)
+	updated = make([]string, 0)
+	removed = make([]string, 0)
+	p.mu.Lock()
+	p.maxRunning = cfg.MaxRunningServers
+
+	var toStop []*managedServer
+	for name, oldMS := range p.servers {
+		newSC, exists := cfg.Servers[name]
+		if !exists || newSC.Disabled {
+			delete(p.servers, name)
+			toStop = append(toStop, oldMS)
+			removed = append(removed, name)
+			continue
+		}
+		if !oldMS.cfg.SameLaunchSpec(newSC) {
+			delete(p.servers, name)
+			toStop = append(toStop, oldMS)
+			p.servers[name] = newManagedServer(name, newSC)
+			updated = append(updated, name)
+		}
+	}
+
+	var inPlace []*managedServer
+	for name, newSC := range cfg.Servers {
+		if newSC.Disabled {
+			continue
+		}
+		if existing, exists := p.servers[name]; exists {
+			inPlace = append(inPlace, existing)
+		} else {
+			p.servers[name] = newManagedServer(name, newSC)
+			added = append(added, name)
+		}
+	}
+	p.mu.Unlock()
+
+	// Update in-place configs (timeouts, keepWarm, maxConcurrent, breaker, policy) outside p.mu.
+	for _, ms := range inPlace {
+		newSC := cfg.Servers[ms.name]
+		ms.mu.Lock()
+		ms.cfg = newSC
+		ms.breaker.reset()
+		close(ms.slotCh)
+		ms.slotCh = make(chan struct{})
+		ms.mu.Unlock()
+	}
+
+	// Stop removed/replaced servers outside p.mu.
+	for _, oldMS := range toStop {
+		p.stopManaged(oldMS)
+	}
+
+	// Enforce lowered maxRunningServers immediately on idle servers.
+	p.startMu.Lock()
+	_ = p.evictLRUIfNeeded(nil, true)
+	p.startMu.Unlock()
+
+	sort.Strings(added)
+	sort.Strings(updated)
+	sort.Strings(removed)
+	return added, updated, removed
+}
+
 // ServerNames returns sorted names of enabled servers.
 func (p *Pool) ServerNames() []string {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
 	names := make([]string, 0, len(p.servers))
 	for name := range p.servers {
 		names = append(names, name)
@@ -121,9 +212,26 @@ func (p *Pool) ServerNames() []string {
 	return names
 }
 
+func (p *Pool) getServer(name string) (*managedServer, bool) {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	ms, ok := p.servers[name]
+	return ms, ok
+}
+
+func (p *Pool) snapshotServers() []*managedServer {
+	p.mu.RLock()
+	defer p.mu.RUnlock()
+	out := make([]*managedServer, 0, len(p.servers))
+	for _, ms := range p.servers {
+		out = append(out, ms)
+	}
+	return out
+}
+
 // IsRunning reports whether the named server is currently running.
 func (p *Pool) IsRunning(name string) bool {
-	ms, ok := p.servers[name]
+	ms, ok := p.getServer(name)
 	if !ok {
 		return false
 	}
@@ -132,40 +240,150 @@ func (p *Pool) IsRunning(name string) bool {
 	return ms.state == StateRunning && ms.proc != nil && ms.proc.Alive()
 }
 
-// Call invokes a JSON-RPC method on the named downstream server, cold-starting it if needed.
+// Call invokes a JSON-RPC method on the named downstream server, enforcing circuit breaking and lazy start.
 func (p *Pool) Call(ctx context.Context, serverName, method string, params any) (json.RawMessage, error) {
 	if p.closed.Load() {
 		return nil, ErrPoolClosed
 	}
-	ms, ok := p.servers[serverName]
+	ms, ok := p.getServer(serverName)
 	if !ok {
 		return nil, fmt.Errorf("unknown server %q", serverName)
 	}
 
-	proc, err := p.acquire(ctx, ms)
+	proc, callTimeout, isProbe, err := p.acquire(ctx, ms)
 	if err != nil {
 		return nil, err
 	}
 
-	callCtx, cancel := context.WithTimeout(ctx, ms.cfg.CallTimeout.Duration)
+	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
 	defer cancel()
 
 	res, callErr := proc.Call(callCtx, method, params)
 
-	// Only tear down the process if the downstream call itself timed out (not caller cancel).
+	// Classify outcome for circuit breaker: only genuine infrastructure failures (crash/timeout) trip it.
+	// Intentional gateway stops (stop_server / reload / Close) and caller cancels never trip the breaker.
 	serverTimedOut := callErr != nil && ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded)
-	p.release(ms, proc, serverTimedOut)
+	var rpcErr *jsonrpc.Error
+	isAppError := callErr != nil && errors.As(callErr, &rpcErr)
+	isNonInfraAbort := callErr != nil && (ctx.Err() != nil || proc.ClosedByGateway() || p.closed.Load())
+	isInfraFailure := callErr != nil && !isAppError && !isNonInfraAbort
+
+	p.release(ms, proc, serverTimedOut, isProbe, isInfraFailure, isNonInfraAbort)
 	return res, callErr
 }
 
-// acquire guarantees single-flight cold start and avoids racing with idle reaping or pool shutdown.
-func (p *Pool) acquire(ctx context.Context, ms *managedServer) (*Process, error) {
+// evictLRUIfNeeded ensures active server count stays within maxRunning (or strictly below if inclusive=false).
+// Caller must hold p.startMu.
+func (p *Pool) evictLRUIfNeeded(exclude *managedServer, inclusive bool) error {
+	p.mu.RLock()
+	maxRun := p.maxRunning
+	var candidates []*managedServer
+	if maxRun > 0 {
+		candidates = make([]*managedServer, 0, len(p.servers))
+		for _, ms := range p.servers {
+			candidates = append(candidates, ms)
+		}
+	}
+	p.mu.RUnlock()
+
+	if maxRun <= 0 {
+		return nil
+	}
+
+	for {
+		activeCount := 0
+		var victim *managedServer
+		var oldest time.Time
+
+		for _, ms := range candidates {
+			ms.mu.Lock()
+			if ms.state == StateRunning || ms.state == StateStarting {
+				activeCount++
+				if ms != exclude && ms.state == StateRunning && ms.inFlight == 0 && !ms.cfg.KeepWarm && ms.proc != nil {
+					if victim == nil || ms.lastActiveAt.Before(oldest) {
+						victim = ms
+						oldest = ms.lastActiveAt
+					}
+				}
+			}
+			ms.mu.Unlock()
+		}
+
+		if inclusive {
+			if activeCount <= maxRun {
+				return nil
+			}
+		} else if activeCount < maxRun {
+			return nil
+		}
+		if victim == nil {
+			return fmt.Errorf("maxRunningServers (%d) reached and no idle evictable server is available", maxRun)
+		}
+
+		victim.mu.Lock()
+		if victim.state != StateRunning || victim.inFlight > 0 || victim.cfg.KeepWarm || victim.proc == nil {
+			victim.mu.Unlock()
+			continue
+		}
+		proc := victim.proc
+		victim.proc = nil
+		victim.state = StateStopping
+		waitCh := make(chan struct{})
+		victim.waitCh = waitCh
+		victim.lruEvictions++
+		victim.mu.Unlock()
+
+		proc.Close()
+
+		victim.mu.Lock()
+		victim.state = StateStopped
+		victim.waitCh = nil
+		close(waitCh)
+		victim.mu.Unlock()
+	}
+}
+
+// acquire guarantees single-flight cold start, circuit-breaker enforcement on every wake-up,
+// concurrency limiting, LRU budget enforcement, and safe shutdown.
+func (p *Pool) acquire(ctx context.Context, ms *managedServer) (*Process, time.Duration, bool, error) {
+	probeHeld := false
+	cancelProbe := func() {
+		if probeHeld {
+			ms.mu.Lock()
+			ms.breaker.onCancel(true)
+			ms.mu.Unlock()
+			probeHeld = false
+		}
+	}
+
 	for {
 		if p.closed.Load() {
-			return nil, ErrPoolClosed
+			cancelProbe()
+			return nil, 0, false, ErrPoolClosed
 		}
 
 		ms.mu.Lock()
+		if !probeHeld {
+			isProbe, cbErr := ms.breaker.allow(ms.name, time.Now(), ms.cfg.CircuitThreshold)
+			if cbErr != nil {
+				ms.mu.Unlock()
+				return nil, 0, false, cbErr
+			}
+			probeHeld = isProbe
+		}
+
+		if ms.cfg.MaxConcurrent > 0 && ms.inFlight >= ms.cfg.MaxConcurrent {
+			slotCh := ms.slotCh
+			ms.mu.Unlock()
+			select {
+			case <-slotCh:
+				continue
+			case <-ctx.Done():
+				cancelProbe()
+				return nil, 0, false, ctx.Err()
+			}
+		}
+
 		switch ms.state {
 		case StateRunning:
 			if ms.proc != nil && ms.proc.Alive() {
@@ -173,8 +391,9 @@ func (p *Pool) acquire(ctx context.Context, ms *managedServer) (*Process, error)
 				ms.totalCalls++
 				ms.lastActiveAt = time.Now()
 				proc := ms.proc
+				timeout := ms.cfg.CallTimeout.Duration
 				ms.mu.Unlock()
-				return proc, nil
+				return proc, timeout, probeHeld, nil
 			}
 			// Process died unexpectedly; clean up and fall through to restart.
 			ms.proc = nil
@@ -193,23 +412,73 @@ func (p *Pool) acquire(ctx context.Context, ms *managedServer) (*Process, error)
 			case <-waitCh:
 				continue
 			case <-ctx.Done():
-				return nil, ctx.Err()
+				cancelProbe()
+				return nil, 0, false, ctx.Err()
 			}
 
 		case StateStopped:
 			if p.closed.Load() {
+				ms.breaker.onCancel(probeHeld)
 				ms.mu.Unlock()
-				return nil, ErrPoolClosed
+				return nil, 0, false, ErrPoolClosed
+			}
+			ms.mu.Unlock()
+
+			// Serialize cold-start budget checks so concurrent cold starts never exceed maxRunningServers.
+			p.startMu.Lock()
+			if p.closed.Load() {
+				p.startMu.Unlock()
+				cancelProbe()
+				return nil, 0, false, ErrPoolClosed
+			}
+			// Re-check after acquiring startMu: a concurrent cold start of the same
+			// server counts toward the active budget, which made the loser fail with
+			// "maxRunningServers reached and no idle evictable server is available".
+			ms.mu.Lock()
+			if ms.state != StateStopped {
+				ms.mu.Unlock()
+				p.startMu.Unlock()
+				continue
+			}
+			ms.mu.Unlock()
+
+			if err := p.evictLRUIfNeeded(ms, false); err != nil {
+				p.startMu.Unlock()
+				cancelProbe()
+				return nil, 0, false, err
+			}
+
+			ms.mu.Lock()
+			if !probeHeld {
+				isProbe, cbErr := ms.breaker.allow(ms.name, time.Now(), ms.cfg.CircuitThreshold)
+				if cbErr != nil {
+					ms.mu.Unlock()
+					p.startMu.Unlock()
+					return nil, 0, false, cbErr
+				}
+				probeHeld = isProbe
+			}
+			if ms.state != StateStopped {
+				ms.mu.Unlock()
+				p.startMu.Unlock()
+				continue
+			}
+			if ms.cfg.MaxConcurrent > 0 && ms.inFlight >= ms.cfg.MaxConcurrent {
+				ms.mu.Unlock()
+				p.startMu.Unlock()
+				continue
 			}
 			ms.state = StateStarting
 			waitCh := make(chan struct{})
 			ms.waitCh = waitCh
+			cfgSnap := ms.cfg
 			ms.mu.Unlock()
+			p.startMu.Unlock()
 
 			// Tie startup context to both caller ctx and pool shutdown ctx.
 			startCtx, cancel := context.WithCancel(ctx)
 			stopCancel := context.AfterFunc(p.baseCtx, cancel)
-			proc, err := StartProcess(startCtx, ms.name, ms.cfg, p.stderrSink)
+			proc, err := StartProcess(startCtx, ms.name, cfgSnap, p.stderrSink)
 			stopCancel()
 			cancel()
 
@@ -217,17 +486,23 @@ func (p *Pool) acquire(ctx context.Context, ms *managedServer) (*Process, error)
 			if err != nil {
 				ms.state = StateStopped
 				ms.waitCh = nil
+				if ctx.Err() != nil || p.closed.Load() {
+					ms.breaker.onCancel(probeHeld)
+				} else {
+					ms.breaker.onInfraFailure(time.Now(), ms.cfg.CircuitThreshold, ms.cfg.CircuitCooldown.Duration, probeHeld)
+				}
 				close(waitCh)
 				ms.mu.Unlock()
-				return nil, err
+				return nil, 0, false, err
 			}
 			if p.closed.Load() {
 				ms.state = StateStopped
 				ms.waitCh = nil
+				ms.breaker.onCancel(probeHeld)
 				close(waitCh)
 				ms.mu.Unlock()
 				proc.Close()
-				return nil, ErrPoolClosed
+				return nil, 0, false, ErrPoolClosed
 			}
 			ms.proc = proc
 			ms.state = StateRunning
@@ -235,12 +510,13 @@ func (p *Pool) acquire(ctx context.Context, ms *managedServer) (*Process, error)
 			ms.inFlight++
 			ms.totalCalls++
 			ms.lastActiveAt = time.Now()
+			timeout := ms.cfg.CallTimeout.Duration
 			ms.waitCh = nil
 			close(waitCh)
 			ms.mu.Unlock()
 
 			go p.watchCrash(ms, proc)
-			return proc, nil
+			return proc, timeout, probeHeld, nil
 		}
 	}
 }
@@ -256,15 +532,28 @@ func (p *Pool) watchCrash(ms *managedServer, proc *Process) {
 	}
 }
 
-func (p *Pool) release(ms *managedServer, proc *Process, timedOut bool) {
+func (p *Pool) release(ms *managedServer, proc *Process, timedOut, isProbe, isInfraFailure, isCallerCancel bool) {
 	var toKill *Process
 	var waitCh chan struct{}
 
+	now := time.Now()
 	ms.mu.Lock()
 	if ms.inFlight > 0 {
 		ms.inFlight--
 	}
-	ms.lastActiveAt = time.Now()
+	close(ms.slotCh)
+	ms.slotCh = make(chan struct{})
+	ms.lastActiveAt = now
+
+	switch {
+	case isCallerCancel:
+		ms.breaker.onCancel(isProbe)
+	case isInfraFailure:
+		ms.breaker.onInfraFailure(now, ms.cfg.CircuitThreshold, ms.cfg.CircuitCooldown.Duration, isProbe)
+	default:
+		ms.breaker.onSuccess(isProbe)
+	}
+
 	// Only tear down a timed-out process when no other healthy calls are in flight on it.
 	if timedOut && ms.inFlight == 0 && ms.proc == proc && ms.state == StateRunning {
 		ms.state = StateStopping
@@ -300,9 +589,9 @@ func (p *Pool) reaperLoop() {
 }
 
 func (p *Pool) reapIdle(now time.Time) {
-	for _, ms := range p.servers {
+	for _, ms := range p.snapshotServers() {
 		ms.mu.Lock()
-		if ms.state != StateRunning || ms.inFlight > 0 || ms.proc == nil {
+		if ms.state != StateRunning || ms.inFlight > 0 || ms.cfg.KeepWarm || ms.proc == nil {
 			ms.mu.Unlock()
 			continue
 		}
@@ -328,14 +617,14 @@ func (p *Pool) reapIdle(now time.Time) {
 	}
 }
 
-// StopIfIdle shuts down a server only if it is currently running with zero in-flight calls.
+// StopIfIdle shuts down a server only if it is currently running with zero in-flight calls and not keepWarm.
 func (p *Pool) StopIfIdle(name string) {
-	ms, ok := p.servers[name]
+	ms, ok := p.getServer(name)
 	if !ok {
 		return
 	}
 	ms.mu.Lock()
-	if ms.state != StateRunning || ms.inFlight > 0 || ms.proc == nil {
+	if ms.state != StateRunning || ms.inFlight > 0 || ms.cfg.KeepWarm || ms.proc == nil {
 		ms.mu.Unlock()
 		return
 	}
@@ -355,13 +644,16 @@ func (p *Pool) StopIfIdle(name string) {
 	ms.mu.Unlock()
 }
 
-// StopServer explicitly shuts down a single server if running.
+// StopServer explicitly shuts down a single server if running (even if keepWarm) and resets its circuit breaker.
 func (p *Pool) StopServer(name string) {
-	ms, ok := p.servers[name]
+	ms, ok := p.getServer(name)
 	if !ok {
 		return
 	}
 	p.stopManaged(ms)
+	ms.mu.Lock()
+	ms.breaker.reset()
+	ms.mu.Unlock()
 }
 
 func (p *Pool) stopManaged(ms *managedServer) {
@@ -400,27 +692,47 @@ func (p *Pool) stopManaged(ms *managedServer) {
 	}
 }
 
-// Stats returns a snapshot of all managed servers' runtime states.
+// Stats returns a snapshot of all managed servers' runtime states, circuit breakers, and memory footprints.
 func (p *Pool) Stats() []ServerStats {
-	names := p.ServerNames()
-	out := make([]ServerStats, 0, len(names))
-	for _, name := range names {
-		ms := p.servers[name]
+	servers := p.snapshotServers()
+	sort.Slice(servers, func(i, j int) bool {
+		return servers[i].name < servers[j].name
+	})
+
+	now := time.Now()
+	out := make([]ServerStats, 0, len(servers))
+	for _, ms := range servers {
 		ms.mu.Lock()
 		var lastActive *time.Time
 		if !ms.lastActiveAt.IsZero() {
 			t := ms.lastActiveAt
 			lastActive = &t
 		}
+		var memBytes uint64
+		var memMB float64
+		if ms.state == StateRunning && ms.proc != nil {
+			memBytes = ms.proc.MemoryBytes()
+			if memBytes > 0 {
+				memMB = math.Round(float64(memBytes)/(1024*1024)*100) / 100
+			}
+		}
+		cbState, cbTrips, cbUntil := ms.breaker.snapshot(now)
 		out = append(out, ServerStats{
-			Name:         ms.name,
-			State:        ms.state,
-			InFlight:     ms.inFlight,
-			ColdStarts:   ms.coldStarts,
-			IdleReaps:    ms.idleReaps,
-			Crashes:      ms.crashes,
-			TotalCalls:   ms.totalCalls,
-			LastActiveAt: lastActive,
+			Name:             ms.name,
+			State:            ms.state,
+			KeepWarm:         ms.cfg.KeepWarm,
+			CircuitState:     cbState,
+			CircuitTrips:     cbTrips,
+			CircuitOpenUntil: cbUntil,
+			InFlight:         ms.inFlight,
+			ColdStarts:       ms.coldStarts,
+			IdleReaps:        ms.idleReaps,
+			LRUEvictions:     ms.lruEvictions,
+			Crashes:          ms.crashes,
+			TotalCalls:       ms.totalCalls,
+			MemoryBytes:      memBytes,
+			MemoryMB:         memMB,
+			LastActiveAt:     lastActive,
 		})
 		ms.mu.Unlock()
 	}
@@ -437,7 +749,7 @@ func (p *Pool) Close() {
 	p.wg.Wait()
 
 	var wg sync.WaitGroup
-	for _, ms := range p.servers {
+	for _, ms := range p.snapshotServers() {
 		wg.Add(1)
 		go func(m *managedServer) {
 			defer wg.Done()

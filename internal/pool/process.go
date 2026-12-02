@@ -35,8 +35,9 @@ type Process struct {
 	writer     *jsonrpc.Writer
 	stderrSink io.Writer
 
-	nextID  atomic.Int64
-	dead    atomic.Bool
+	nextID          atomic.Int64
+	dead            atomic.Bool
+	closedByGateway atomic.Bool
 	mu      sync.Mutex
 	pending map[int64]chan *jsonrpc.Message
 	closed  bool
@@ -168,7 +169,7 @@ func StartProcess(ctx context.Context, name string, cfg config.ServerConfig, std
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "mcplazy",
-			"version": "0.2.3",
+			"version": "0.4.2",
 		},
 	}
 	if _, err := p.Call(initCtx, "initialize", initParams); err != nil {
@@ -405,10 +406,29 @@ func (p *Process) Alive() bool {
 	return !p.dead.Load()
 }
 
+// ClosedByGateway reports whether Close() was explicitly initiated by the gateway.
+func (p *Process) ClosedByGateway() bool {
+	return p.closedByGateway.Load()
+}
+
+// MemoryBytes returns the current resident memory footprint (RSS / Working Set) in bytes, or 0 if unavailable.
+func (p *Process) MemoryBytes() uint64 {
+	if p.dead.Load() {
+		return 0
+	}
+	p.procMu.Lock()
+	defer p.procMu.Unlock()
+	if p.reaped || p.ctrl == nil {
+		return 0
+	}
+	return p.ctrl.memoryBytes(p.cmd)
+}
+
 // Close gracefully closes stdin and waits briefly before force-killing the entire process tree.
 // It is guaranteed to return within a bounded timeout even if a detached grandchild holds pipes.
 func (p *Process) Close() {
 	p.closeOnce.Do(func() {
+		p.closedByGateway.Store(true)
 		_ = p.stdin.Close()
 		graceTimer := time.NewTimer(gracefulExitWait)
 		select {
