@@ -431,6 +431,18 @@ func (p *Pool) acquire(ctx context.Context, ms *managedServer) (*Process, time.D
 				cancelProbe()
 				return nil, 0, false, ErrPoolClosed
 			}
+			// Another goroutine may have started this server while we waited for
+			// startMu. Re-check before evicting: a concurrently starting server
+			// counts toward the active budget, which could otherwise make the
+			// eviction look for a non-existent victim and fail this cold start.
+			ms.mu.Lock()
+			if ms.state != StateStopped {
+				ms.mu.Unlock()
+				p.startMu.Unlock()
+				continue
+			}
+			ms.mu.Unlock()
+
 			if err := p.evictLRUIfNeeded(ms, false); err != nil {
 				p.startMu.Unlock()
 				cancelProbe()
