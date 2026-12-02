@@ -231,15 +231,30 @@ func TestPoolLRUEvictionKeepWarmAndConcurrencyLimit(t *testing.T) {
 		}
 	}
 
-	// Wait past idleTimeout: "b" should be reaped, while "warm" remains running!
-	time.Sleep(250 * time.Millisecond)
-	for _, st := range p.Stats() {
-		if st.Name == "warm" && st.State != StateRunning {
-			t.Fatalf("expected keepWarm server exempt from idle reaper, got %+v", st)
+	// Wait past idleTimeout: "b" should be reaped, while "warm" remains running.
+	// The reaper transitions b to StateStopping and only reports StateStopped after
+	// the child process has fully exited, which can take longer than idleTimeout on
+	// slow/loaded CI runners, so poll instead of asserting after a fixed sleep.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var bStat ServerStats
+		bStopped := false
+		for _, st := range p.Stats() {
+			if st.Name == "warm" && st.State != StateRunning {
+				t.Fatalf("expected keepWarm server exempt from idle reaper, got %+v", st)
+			}
+			if st.Name == "b" {
+				bStat = st
+				bStopped = st.State == StateStopped
+			}
 		}
-		if st.Name == "b" && st.State != StateStopped {
-			t.Fatalf("expected non-keepWarm server b reaped, got %+v", st)
+		if bStopped {
+			break
 		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected non-keepWarm server b reaped, got %+v", bStat)
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 
 	// Verify MaxConcurrent=1 serializes concurrent calls on "b" without failing.
