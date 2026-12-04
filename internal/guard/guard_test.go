@@ -211,3 +211,35 @@ func TestLoopDetector(t *testing.T) {
 		t.Fatalf("call 3 should trigger loop detector, got: %v", err)
 	}
 }
+
+func TestValidateBooleanSubSchemas(t *testing.T) {
+	schema := json.RawMessage(`{
+		"type": "object",
+		"properties": {
+			"forbidden": false,
+			"list": {"type": "array", "items": false}
+		},
+		"patternProperties": {
+			"^secret_": false
+		}
+	}`)
+	if err := ValidateArguments(schema, json.RawMessage(`{"list":[]}`)); err != nil {
+		t.Fatalf("expected empty list to pass, got: %v", err)
+	}
+	if err := ValidateArguments(schema, json.RawMessage(`{"forbidden":1}`)); err == nil || !strings.Contains(err.Error(), "disallowed") {
+		t.Fatalf("expected properties:false to reject, got: %v", err)
+	}
+	if err := ValidateArguments(schema, json.RawMessage(`{"secret_key":"x"}`)); err == nil || !strings.Contains(err.Error(), "disallowed") {
+		t.Fatalf("expected patternProperties:false to reject, got: %v", err)
+	}
+	if err := ValidateArguments(schema, json.RawMessage(`{"list":[1]}`)); err == nil || !strings.Contains(err.Error(), "disallowed") {
+		t.Fatalf("expected items:false to reject non-empty array, got: %v", err)
+	}
+}
+
+func TestValidateArgumentsRejectsTrailingGarbage(t *testing.T) {
+	schema := json.RawMessage(`{"type":"object"}`)
+	if err := ValidateArguments(schema, json.RawMessage(`{"a":1} trailing`)); err == nil {
+		t.Fatalf("expected trailing garbage after JSON object to fail validation")
+	}
+}

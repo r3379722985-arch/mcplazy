@@ -9,6 +9,7 @@ import (
 	"io"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/r3379722985-arch/mcplazy/internal/catalog"
 	"github.com/r3379722985-arch/mcplazy/internal/config"
@@ -19,7 +20,7 @@ import (
 
 const (
 	ServerName      = "mcplazy"
-	ServerVersion   = "0.4.3"
+	ServerVersion   = "0.7.9"
 	ProtocolVersion = "2024-11-05"
 	maxListPages    = 100
 )
@@ -71,8 +72,14 @@ type Gateway struct {
 	cfg     *config.Config
 	pool    *pool.Pool
 	catalog *catalog.Catalog
-	guard   *guard.Tracker
-	loops   *guard.LoopDetector
+	guard     *guard.Tracker
+	loops     *guard.LoopDetector
+	events    *eventLog
+	logs      *logBuffer
+	hub       *uiHub
+	closeOnce sync.Once
+	closeCh   chan struct{}
+	startedAt time.Time
 }
 
 // New constructs a Gateway with its process pool and tool catalog.
@@ -84,7 +91,9 @@ func New(cfg *config.Config, stderrSink io.Writer) *Gateway {
 func NewWithConfigPath(cfg *config.Config, cfgPath string, stderrSink io.Writer) *Gateway {
 	metaBytes, _ := json.Marshal(metaTools)
 	tags := extractTags(cfg)
-	cat := catalog.New(cfg.CachePath, tags, len(metaBytes), stderrSink)
+	hub := newUIHub()
+	logBuf := newLogBuffer(stderrSink, defaultLogCapacity, hub.Notify)
+	cat := catalog.New(cfg.CachePath, tags, len(metaBytes), logBuf)
 	cat.Prune(
 		func(server string) bool {
 			sc, ok := cfg.Servers[server]
@@ -95,13 +104,20 @@ func NewWithConfigPath(cfg *config.Config, cfgPath string, stderrSink io.Writer)
 			return ok && !sc.Disabled && sc.IsToolAllowed(tool)
 		},
 	)
+	p := pool.New(cfg, logBuf)
+	p.SetOnChange(hub.Notify)
 	return &Gateway{
-		cfgPath: cfgPath,
-		cfg:     cfg,
-		pool:    pool.New(cfg, stderrSink),
-		catalog: cat,
-		guard:   &guard.Tracker{},
-		loops:   guard.NewLoopDetector(),
+		cfgPath:   cfgPath,
+		cfg:       cfg,
+		pool:      p,
+		catalog:   cat,
+		guard:     &guard.Tracker{},
+		loops:     guard.NewLoopDetector(),
+		events:    newEventLog(defaultEventCapacity, hub.Notify),
+		logs:      logBuf,
+		hub:       hub,
+		closeCh:   make(chan struct{}),
+		startedAt: time.Now().UTC(),
 	}
 }
 
@@ -132,16 +148,24 @@ func (g *Gateway) Pool() *pool.Pool { return g.pool }
 // Catalog exposes the underlying tool catalog.
 func (g *Gateway) Catalog() *catalog.Catalog { return g.catalog }
 
-// Close shuts down all downstream processes cleanly.
+// Close shuts down all downstream processes and active UI streams cleanly.
 func (g *Gateway) Close() {
+	g.closeOnce.Do(func() {
+		close(g.closeCh)
+		g.hub.Close()
+	})
 	g.pool.Close()
+	g.logs.Flush()
 }
 
 // ReloadConfig reloads configuration from disk and hot-applies changes to pool and catalog.
 func (g *Gateway) ReloadConfig(overridePath string) (added, updated, removed []string, err error) {
 	g.reloadMu.Lock()
 	defer g.reloadMu.Unlock()
+	return g.reloadConfigLocked(overridePath, true)
+}
 
+func (g *Gateway) reloadConfigLocked(overridePath string, recordEvent bool) (added, updated, removed []string, err error) {
 	g.cfgMu.RLock()
 	target := g.cfgPath
 	g.cfgMu.RUnlock()
@@ -154,6 +178,13 @@ func (g *Gateway) ReloadConfig(overridePath string) (added, updated, removed []s
 
 	newCfg, err := config.Load(target)
 	if err != nil {
+		if recordEvent {
+			g.events.Record(Event{
+				Kind:    "reload",
+				Status:  "error",
+				Message: err.Error(),
+			})
+		}
 		return nil, nil, nil, err
 	}
 
@@ -189,6 +220,15 @@ func (g *Gateway) ReloadConfig(overridePath string) (added, updated, removed []s
 		_ = g.catalog.Save()
 	}
 
+	if recordEvent {
+		g.events.Record(Event{
+			Kind:    "reload",
+			Status:  "ok",
+			Message: fmt.Sprintf("added=%d updated=%d removed=%d", len(added), len(updated), len(removed)),
+		})
+	} else {
+		g.hub.Notify()
+	}
 	return added, updated, removed, nil
 }
 
@@ -197,6 +237,12 @@ func (g *Gateway) SyncAll(ctx context.Context) (map[string]int, error) {
 	counts := make(map[string]int)
 	var firstErr error
 	for _, name := range g.pool.ServerNames() {
+		if ctx.Err() != nil {
+			if firstErr == nil {
+				firstErr = ctx.Err()
+			}
+			break
+		}
 		n, err := g.refreshServer(ctx, name)
 		g.pool.StopServer(name)
 		if err != nil {
@@ -207,7 +253,110 @@ func (g *Gateway) SyncAll(ctx context.Context) (map[string]int, error) {
 		}
 		counts[name] = n
 	}
+	status := "ok"
+	msg := fmt.Sprintf("synced %d server(s)", len(counts))
+	if firstErr != nil {
+		status = "error"
+		msg = firstErr.Error()
+	}
+	g.events.Record(Event{
+		Kind:    "sync",
+		Server:  "*",
+		Status:  status,
+		Message: msg,
+	})
 	return counts, firstErr
+}
+
+// SyncAllLive refreshes cached tools for all enabled servers without killing already-running or keepWarm servers.
+func (g *Gateway) SyncAllLive(ctx context.Context) (map[string]int, map[string]string) {
+	start := time.Now()
+	counts := make(map[string]int)
+	errs := make(map[string]string)
+	for _, name := range g.pool.ServerNames() {
+		if ctx.Err() != nil {
+			errs[name] = ctx.Err().Error()
+			break
+		}
+		wasRunning := g.pool.IsRunning(name)
+		n, err := g.refreshServer(ctx, name)
+		if !wasRunning {
+			g.pool.StopIfIdle(name)
+		}
+		if err != nil {
+			errs[name] = err.Error()
+			continue
+		}
+		counts[name] = n
+	}
+	status := "ok"
+	msg := fmt.Sprintf("synced %d server(s)", len(counts))
+	if len(errs) > 0 {
+		if len(counts) == 0 {
+			status = "error"
+		}
+		msg = fmt.Sprintf("synced %d server(s), %d failed", len(counts), len(errs))
+	}
+	g.events.Record(Event{
+		Kind:       "sync",
+		Server:     "*",
+		Status:     status,
+		DurationMs: time.Since(start).Milliseconds(),
+		Message:    msg,
+	})
+	return counts, errs
+}
+
+// SyncServer refreshes cached tools for a single server, stopping it afterward if it was previously stopped.
+func (g *Gateway) SyncServer(ctx context.Context, server string) (int, error) {
+	start := time.Now()
+	wasRunning := g.pool.IsRunning(server)
+	n, err := g.refreshServer(ctx, server)
+	if !wasRunning {
+		g.pool.StopIfIdle(server)
+	}
+	ev := Event{
+		Kind:       "sync",
+		Server:     server,
+		DurationMs: time.Since(start).Milliseconds(),
+	}
+	if err != nil {
+		ev.Status = "error"
+		ev.Message = err.Error()
+	} else {
+		ev.Status = "ok"
+		ev.Message = fmt.Sprintf("%d tools cached", n)
+	}
+	g.events.Record(ev)
+	return n, err
+}
+
+// StopServer stops one server (or "*" for all) and resets its circuit breaker.
+func (g *Gateway) StopServer(server string) ([]string, error) {
+	if server == "*" {
+		names := g.pool.ServerNames()
+		for _, name := range names {
+			g.pool.StopServer(name)
+		}
+		g.events.Record(Event{
+			Kind:    "stop",
+			Server:  "*",
+			Status:  "ok",
+			Message: fmt.Sprintf("stopped %d server(s)", len(names)),
+		})
+		return names, nil
+	}
+	sc, _, ok := g.getServerConfig(server)
+	if !ok || sc.Disabled {
+		return nil, fmt.Errorf("unknown or disabled server %q", server)
+	}
+	g.pool.StopServer(server)
+	g.events.Record(Event{
+		Kind:   "stop",
+		Server: server,
+		Status: "ok",
+	})
+	return []string{server}, nil
 }
 
 // ServeStdio reads JSON-RPC 2.0 requests from in and writes responses to out until EOF or ctx cancel.
@@ -239,6 +388,48 @@ func (g *Gateway) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) e
 		}
 	}()
 
+	type cancelEntry struct {
+		seq    uint64
+		cancel context.CancelFunc
+	}
+	var inFlightMu sync.Mutex
+	var inFlightSeq uint64
+	inFlight := make(map[string]cancelEntry)
+	registerCancel := func(rawID json.RawMessage, cancel context.CancelFunc) (string, uint64) {
+		key := canonicalIDKey(rawID)
+		if key == "" {
+			return "", 0
+		}
+		inFlightMu.Lock()
+		inFlightSeq++
+		seq := inFlightSeq
+		inFlight[key] = cancelEntry{seq: seq, cancel: cancel}
+		inFlightMu.Unlock()
+		return key, seq
+	}
+	unregisterCancel := func(key string, seq uint64) {
+		if key == "" {
+			return
+		}
+		inFlightMu.Lock()
+		if cur, ok := inFlight[key]; ok && cur.seq == seq {
+			delete(inFlight, key)
+		}
+		inFlightMu.Unlock()
+	}
+	cancelByID := func(rawID json.RawMessage) {
+		key := canonicalIDKey(rawID)
+		if key == "" {
+			return
+		}
+		inFlightMu.Lock()
+		entry := inFlight[key]
+		inFlightMu.Unlock()
+		if entry.cancel != nil {
+			entry.cancel()
+		}
+	}
+
 	var wg sync.WaitGroup
 	defer func() {
 		serveCancel()
@@ -265,17 +456,40 @@ func (g *Gateway) ServeStdio(ctx context.Context, in io.Reader, out io.Writer) e
 				return res.err
 			}
 			if res.msg.IsNotification() {
+				if res.msg.Method == "notifications/cancelled" {
+					if reqID, ok := extractCancelledRequestID(res.msg.Params); ok {
+						cancelByID(reqID)
+					}
+				}
+				continue
+			}
+			if res.msg.IsResponse() {
 				continue
 			}
 
+			reqCtx := serveCtx
+			var reqCancel context.CancelFunc
+			var idKey string
+			var idSeq uint64
+			if res.msg.Method != "initialize" {
+				reqCtx, reqCancel = context.WithCancel(serveCtx)
+				idKey, idSeq = registerCancel(res.msg.ID, reqCancel)
+			}
+
 			wg.Add(1)
-			go func(m *jsonrpc.Message) {
+			go func(m *jsonrpc.Message, rCtx context.Context, rCancel context.CancelFunc, key string, seq uint64) {
 				defer wg.Done()
-				resp := g.HandleMessage(serveCtx, m)
-				if resp != nil && serveCtx.Err() == nil {
+				if rCancel != nil {
+					defer func() {
+						unregisterCancel(key, seq)
+						rCancel()
+					}()
+				}
+				resp := g.HandleMessage(rCtx, m)
+				if resp != nil && rCtx.Err() == nil && serveCtx.Err() == nil {
 					_ = writer.WriteMessage(resp)
 				}
-			}(res.msg)
+			}(res.msg, reqCtx, reqCancel, idKey, idSeq)
 		}
 	}
 }
@@ -322,6 +536,9 @@ func (g *Gateway) HandleMessage(ctx context.Context, msg *jsonrpc.Message) *json
 	case "tools/call":
 		return g.handleToolCall(ctx, msg)
 
+	case "":
+		return jsonrpc.NewErrorResponse(msg.ID, jsonrpc.CodeInvalidRequest, "missing jsonrpc method")
+
 	default:
 		return jsonrpc.NewErrorResponse(msg.ID, jsonrpc.CodeMethodNotFound, fmt.Sprintf("method %q not supported", msg.Method))
 	}
@@ -360,6 +577,7 @@ func (g *Gateway) toolListServers(id json.RawMessage) *jsonrpc.Message {
 	stats := g.pool.Stats()
 	type item struct {
 		Name         string            `json:"name"`
+		Transport    string            `json:"transport"`
 		Description  string            `json:"description,omitempty"`
 		Tags         []string          `json:"tags,omitempty"`
 		State        pool.ServerState  `json:"state"`
@@ -369,9 +587,13 @@ func (g *Gateway) toolListServers(id json.RawMessage) *jsonrpc.Message {
 	}
 	items := make([]item, 0, len(stats))
 	for _, st := range stats {
-		sc, _, _ := g.getServerConfig(st.Name)
+		sc, _, ok := g.getServerConfig(st.Name)
+		if !ok || sc.Disabled {
+			continue
+		}
 		items = append(items, item{
 			Name:         st.Name,
+			Transport:    st.Transport,
 			Description:  sc.Description,
 			Tags:         sc.Tags,
 			State:        st.State,
@@ -446,6 +668,171 @@ func (g *Gateway) toolSearchTools(ctx context.Context, id json.RawMessage, rawAr
 	return textToolResult(id, results, false)
 }
 
+// InvokeOutcome holds the structured result of a full-pipeline downstream tool invocation.
+type InvokeOutcome struct {
+	OK            bool            `json:"ok"`
+	Status        string          `json:"status"`
+	DurationMs    int64           `json:"duration_ms"`
+	Redactions    int             `json:"redactions,omitempty"`
+	Spilled       bool            `json:"spilled,omitempty"`
+	SpillPath     string          `json:"spill_path,omitempty"`
+	Result        json.RawMessage `json:"result,omitempty"`
+	Error         string          `json:"error,omitempty"`
+	InvalidParams bool            `json:"-"`
+}
+
+// InvokeTool runs a downstream tool call through the complete gateway pipeline:
+// policy -> normalization -> zero-cold-start schema check -> loop detector -> pool -> output guard -> event log.
+func (g *Gateway) InvokeTool(ctx context.Context, server, tool string, rawArguments json.RawMessage) InvokeOutcome {
+	start := time.Now()
+	sc, spillDir, ok := g.getServerConfig(server)
+	if !ok || sc.Disabled {
+		return InvokeOutcome{
+			Status:     "error",
+			DurationMs: time.Since(start).Milliseconds(),
+			Error:      fmt.Sprintf("unknown or disabled server %q", server),
+		}
+	}
+	if !sc.IsToolAllowed(tool) {
+		msg := fmt.Sprintf("tool %q is blocked by policy on server %q", tool, server)
+		dur := time.Since(start).Milliseconds()
+		var ap, aj string
+		var at bool
+		if norm, nErr := normalizeToolArguments(rawArguments); nErr == nil {
+			ap, aj, at = formatArgsCapture(norm)
+		}
+		g.events.Record(Event{
+			Kind:          "invoke",
+			Server:        server,
+			Tool:          tool,
+			Status:        "policy_blocked",
+			DurationMs:    dur,
+			ArgsPreview:   ap,
+			ArgsJSON:      aj,
+			ArgsTruncated: at,
+			Message:       msg,
+		})
+		return InvokeOutcome{Status: "policy_blocked", DurationMs: dur, Error: msg}
+	}
+
+	normalizedArgs, err := normalizeToolArguments(rawArguments)
+	if err != nil {
+		return InvokeOutcome{
+			Status:        "error",
+			DurationMs:    time.Since(start).Milliseconds(),
+			Error:         err.Error(),
+			InvalidParams: true,
+		}
+	}
+	argsPreview, argsJSON, argsTrunc := formatArgsCapture(normalizedArgs)
+
+	// Zero-cold-start pre-flight validation against cached inputSchema before waking the process.
+	if sc.ValidateArgsEnabled() {
+		if cachedTool, found := g.catalog.GetTool(server, tool); found && len(cachedTool.InputSchema) > 0 {
+			if vErr := guard.ValidateArguments(cachedTool.InputSchema, normalizedArgs); vErr != nil {
+				g.guard.RecordValidationReject()
+				dur := time.Since(start).Milliseconds()
+				g.events.Record(Event{
+					Kind:        "invoke",
+					Server:      server,
+					Tool:        tool,
+					Status:      "validation_rejected",
+					DurationMs:  dur,
+					ArgsPreview:   argsPreview,
+					ArgsJSON:      argsJSON,
+					ArgsTruncated: argsTrunc,
+					Message:     vErr.Error(),
+				})
+				return InvokeOutcome{Status: "validation_rejected", DurationMs: dur, Error: vErr.Error()}
+			}
+		}
+	}
+
+	loopThreshold, loopWindow := g.getLoopConfig()
+	if lErr := g.loops.Check(server, tool, normalizedArgs, loopThreshold, loopWindow); lErr != nil {
+		g.guard.RecordLoopBlock()
+		dur := time.Since(start).Milliseconds()
+		g.events.Record(Event{
+			Kind:        "invoke",
+			Server:      server,
+			Tool:        tool,
+			Status:      "loop_blocked",
+			DurationMs:  dur,
+			ArgsPreview:   argsPreview,
+			ArgsJSON:      argsJSON,
+			ArgsTruncated: argsTrunc,
+			Message:     lErr.Error(),
+		})
+		return InvokeOutcome{Status: "loop_blocked", DurationMs: dur, Error: lErr.Error()}
+	}
+
+	downstreamParams := map[string]any{
+		"name":      tool,
+		"arguments": normalizedArgs,
+	}
+	rawResult, err := g.pool.Call(ctx, server, "tools/call", downstreamParams)
+	if err != nil {
+		dur := time.Since(start).Milliseconds()
+		g.events.Record(Event{
+			Kind:        "invoke",
+			Server:      server,
+			Tool:        tool,
+			Status:      "error",
+			DurationMs:  dur,
+			ArgsPreview:   argsPreview,
+			ArgsJSON:      argsJSON,
+			ArgsTruncated: argsTrunc,
+			Message:     err.Error(),
+		})
+		return InvokeOutcome{Status: "error", DurationMs: dur, Error: err.Error()}
+	}
+
+	if len(bytes.TrimSpace(rawResult)) == 0 {
+		rawResult = json.RawMessage(`{"content":[]}`)
+	}
+
+	maxBytes := sc.MaxResultBytes
+	if maxBytes < 0 {
+		maxBytes = 0
+	}
+	rep := guard.ProcessOutput(rawResult, guard.OutputOptions{
+		RedactSecrets:  sc.RedactSecretsEnabled(),
+		MaxResultBytes: maxBytes,
+		SpillDir:       spillDir,
+		Server:         server,
+		Tool:           tool,
+	})
+	g.guard.RecordRedactions(rep.Redactions)
+	if rep.Spilled {
+		g.guard.RecordSpill(rep.OriginalBytes)
+	}
+	dur := time.Since(start).Milliseconds()
+	g.events.Record(Event{
+		Kind:          "invoke",
+		Server:        server,
+		Tool:          tool,
+		Status:        "ok",
+		DurationMs:    dur,
+		Redactions:    rep.Redactions,
+		Spilled:       rep.Spilled,
+		SpillPath:     rep.SpillPath,
+		ArgsPreview:   argsPreview,
+		ArgsJSON:      argsJSON,
+		ArgsTruncated: argsTrunc,
+		ResultPreview: formatResultPreview(rep.Result),
+	})
+
+	return InvokeOutcome{
+		OK:         true,
+		Status:     "ok",
+		DurationMs: dur,
+		Redactions: rep.Redactions,
+		Spilled:    rep.Spilled,
+		SpillPath:  rep.SpillPath,
+		Result:     rep.Result,
+	}
+}
+
 func (g *Gateway) toolInvokeTool(ctx context.Context, id json.RawMessage, rawArgs json.RawMessage) *jsonrpc.Message {
 	var args struct {
 		Server    string          `json:"server"`
@@ -459,64 +846,17 @@ func (g *Gateway) toolInvokeTool(ctx context.Context, id json.RawMessage, rawArg
 		return jsonrpc.NewErrorResponse(id, jsonrpc.CodeInvalidParams, "invoke_tool requires both server and tool")
 	}
 
-	sc, spillDir, ok := g.getServerConfig(args.Server)
-	if !ok || sc.Disabled {
-		return textToolResult(id, map[string]string{"error": fmt.Sprintf("unknown or disabled server %q", args.Server)}, true)
+	out := g.InvokeTool(ctx, args.Server, args.Tool, args.Arguments)
+	if out.InvalidParams {
+		return jsonrpc.NewErrorResponse(id, jsonrpc.CodeInvalidParams, out.Error)
 	}
-	if !sc.IsToolAllowed(args.Tool) {
-		return textToolResult(id, map[string]string{"error": fmt.Sprintf("tool %q is blocked by policy on server %q", args.Tool, args.Server)}, true)
+	if !out.OK {
+		return textToolResult(id, map[string]string{"error": out.Error}, true)
 	}
-
-	normalizedArgs, err := normalizeToolArguments(args.Arguments)
-	if err != nil {
-		return jsonrpc.NewErrorResponse(id, jsonrpc.CodeInvalidParams, err.Error())
-	}
-
-	// Zero-cold-start pre-flight validation against cached inputSchema before waking the process.
-	if sc.ValidateArgsEnabled() {
-		if cachedTool, found := g.catalog.GetTool(args.Server, args.Tool); found && len(cachedTool.InputSchema) > 0 {
-			if vErr := guard.ValidateArguments(cachedTool.InputSchema, normalizedArgs); vErr != nil {
-				g.guard.RecordValidationReject()
-				return textToolResult(id, map[string]string{"error": vErr.Error()}, true)
-			}
-		}
-	}
-
-	loopThreshold, loopWindow := g.getLoopConfig()
-	if lErr := g.loops.Check(args.Server, args.Tool, normalizedArgs, loopThreshold, loopWindow); lErr != nil {
-		g.guard.RecordLoopBlock()
-		return textToolResult(id, map[string]string{"error": lErr.Error()}, true)
-	}
-
-	downstreamParams := map[string]any{
-		"name":      args.Tool,
-		"arguments": normalizedArgs,
-	}
-	rawResult, err := g.pool.Call(ctx, args.Server, "tools/call", downstreamParams)
-	if err != nil {
-		return textToolResult(id, map[string]string{"error": err.Error()}, true)
-	}
-
-	maxBytes := sc.MaxResultBytes
-	if maxBytes < 0 {
-		maxBytes = 0
-	}
-	rep := guard.ProcessOutput(rawResult, guard.OutputOptions{
-		RedactSecrets:  sc.RedactSecretsEnabled(),
-		MaxResultBytes: maxBytes,
-		SpillDir:       spillDir,
-		Server:         args.Server,
-		Tool:           args.Tool,
-	})
-	g.guard.RecordRedactions(rep.Redactions)
-	if rep.Spilled {
-		g.guard.RecordSpill(rep.OriginalBytes)
-	}
-
 	return &jsonrpc.Message{
 		JSONRPC: jsonrpc.Version,
 		ID:      id,
-		Result:  rep.Result,
+		Result:  out.Result,
 	}
 }
 
@@ -543,6 +883,37 @@ func normalizeToolArguments(raw json.RawMessage) (json.RawMessage, error) {
 	return json.RawMessage(trimmed), nil
 }
 
+func formatArgsCapture(normalized json.RawMessage) (preview string, full string, truncated bool) {
+	trimmed := bytes.TrimSpace(normalized)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("{}")) {
+		return "", "{}", false
+	}
+	redactedBytes, _ := guard.RedactJSON(trimmed)
+	redacted := string(redactedBytes)
+	preview = truncateRunes(redacted, 140)
+	if utf8.RuneCountInString(redacted) > 4096 {
+		return preview, "", true
+	}
+	return preview, redacted, false
+}
+
+func formatResultPreview(raw json.RawMessage) string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return ""
+	}
+	var tr struct {
+		Content []struct {
+			Type string `json:"type"`
+			Text string `json:"text"`
+		} `json:"content"`
+	}
+	if err := json.Unmarshal(trimmed, &tr); err == nil && len(tr.Content) == 1 && tr.Content[0].Type == "text" {
+		return truncateRunes(tr.Content[0].Text, 1024)
+	}
+	return truncateRunes(string(trimmed), 1024)
+}
+
 func (g *Gateway) toolStopServer(id json.RawMessage, rawArgs json.RawMessage) *jsonrpc.Message {
 	var args struct {
 		Server string `json:"server"`
@@ -553,18 +924,13 @@ func (g *Gateway) toolStopServer(id json.RawMessage, rawArgs json.RawMessage) *j
 	if args.Server == "" {
 		return jsonrpc.NewErrorResponse(id, jsonrpc.CodeInvalidParams, "stop_server requires server")
 	}
+	stopped, err := g.StopServer(args.Server)
+	if err != nil {
+		return textToolResult(id, map[string]string{"error": err.Error()}, true)
+	}
 	if args.Server == "*" {
-		names := g.pool.ServerNames()
-		for _, name := range names {
-			g.pool.StopServer(name)
-		}
-		return textToolResult(id, map[string]any{"stopped": names}, false)
+		return textToolResult(id, map[string]any{"stopped": stopped}, false)
 	}
-	sc, _, ok := g.getServerConfig(args.Server)
-	if !ok || sc.Disabled {
-		return textToolResult(id, map[string]string{"error": fmt.Sprintf("unknown or disabled server %q", args.Server)}, true)
-	}
-	g.pool.StopServer(args.Server)
 	return textToolResult(id, map[string]any{"server": args.Server, "state": pool.StateStopped}, false)
 }
 
@@ -648,7 +1014,7 @@ func (g *Gateway) refreshServer(ctx context.Context, server string) (int, error)
 }
 
 func textToolResult(id json.RawMessage, payload any, isError bool) *jsonrpc.Message {
-	b, _ := json.Marshal(payload)
+	b, _ := jsonrpc.MarshalNoEscape(payload)
 	res := map[string]any{
 		"content": []map[string]any{
 			{
@@ -660,4 +1026,29 @@ func textToolResult(id json.RawMessage, payload any, isError bool) *jsonrpc.Mess
 	}
 	msg, _ := jsonrpc.NewResponse(id, res)
 	return msg
+}
+
+func canonicalIDKey(rawID json.RawMessage) string {
+	trimmed := bytes.TrimSpace(rawID)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return ""
+	}
+	return string(trimmed)
+}
+
+func extractCancelledRequestID(params json.RawMessage) (json.RawMessage, bool) {
+	if len(bytes.TrimSpace(params)) == 0 {
+		return nil, false
+	}
+	var p struct {
+		RequestID json.RawMessage `json:"requestId"`
+	}
+	if err := json.Unmarshal(params, &p); err != nil {
+		return nil, false
+	}
+	trimmed := bytes.TrimSpace(p.RequestID)
+	if len(trimmed) == 0 || bytes.Equal(trimmed, []byte("null")) {
+		return nil, false
+	}
+	return trimmed, true
 }

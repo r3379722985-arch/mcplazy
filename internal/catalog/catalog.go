@@ -102,10 +102,13 @@ func (c *Catalog) SetCachePath(cachePath string) {
 
 // Load reads cached tool definitions from disk if present.
 func (c *Catalog) Load() error {
-	if c.cachePath == "" {
+	c.mu.RLock()
+	cachePath := c.cachePath
+	c.mu.RUnlock()
+	if cachePath == "" {
 		return nil
 	}
-	data, err := os.ReadFile(c.cachePath)
+	data, err := os.ReadFile(cachePath)
 	if err != nil {
 		return err
 	}
@@ -158,13 +161,15 @@ func (c *Catalog) Prune(serverAllowed func(server string) bool, toolAllowed func
 
 // Save writes the current tool cache atomically to disk.
 func (c *Catalog) Save() error {
-	if c.cachePath == "" {
-		return nil
-	}
 	c.saveMu.Lock()
 	defer c.saveMu.Unlock()
 
 	c.mu.RLock()
+	cachePath := c.cachePath
+	if cachePath == "" {
+		c.mu.RUnlock()
+		return nil
+	}
 	dc := diskCache{
 		Version: 1,
 		Servers: c.servers,
@@ -175,7 +180,7 @@ func (c *Catalog) Save() error {
 		return err
 	}
 
-	dir := filepath.Dir(c.cachePath)
+	dir := filepath.Dir(cachePath)
 	if dir == "" {
 		dir = "."
 	}
@@ -199,7 +204,7 @@ func (c *Catalog) Save() error {
 		_ = os.Remove(tmpPath)
 		return err
 	}
-	if err := os.Rename(tmpPath, c.cachePath); err != nil {
+	if err := os.Rename(tmpPath, cachePath); err != nil {
 		_ = os.Remove(tmpPath)
 		return err
 	}
@@ -276,8 +281,18 @@ func (c *Catalog) GetTool(server, name string) (Tool, bool) {
 	return Tool{}, false
 }
 
-// Search performs strict-AND keyword scoring with IDF weighting across cached tools.
+// Search performs strict-AND keyword scoring with IDF weighting across cached tools
+// and records loaded schema footprints when includeSchema is true.
 func (c *Catalog) Search(query, serverFilter string, includeSchema bool, limit int) []SearchResult {
+	return c.search(query, serverFilter, includeSchema, limit, true)
+}
+
+// SearchReadOnly performs the same search without modifying token-savings loadedTools metrics.
+func (c *Catalog) SearchReadOnly(query, serverFilter string, includeSchema bool, limit int) []SearchResult {
+	return c.search(query, serverFilter, includeSchema, limit, false)
+}
+
+func (c *Catalog) search(query, serverFilter string, includeSchema bool, limit int, trackLoaded bool) []SearchResult {
 	if limit <= 0 {
 		limit = 20
 	}
@@ -292,13 +307,15 @@ func (c *Catalog) Search(query, serverFilter string, includeSchema bool, limit i
 		if serverFilter != "" && srvName != serverFilter {
 			continue
 		}
+		if len(tokens) == 0 {
+			totalDocs += len(sc.Tools)
+			continue
+		}
 		tags := strings.ToLower(strings.Join(c.serverTags[srvName], " "))
+		srvLower := strings.ToLower(srvName)
 		for _, t := range sc.Tools {
 			totalDocs++
-			if len(tokens) == 0 {
-				continue
-			}
-			hay := strings.ToLower(t.Name + " " + t.Description + " " + srvName + " " + tags)
+			hay := strings.ToLower(t.Name) + " " + strings.ToLower(t.Description) + " " + srvLower + " " + tags
 			for _, tok := range tokens {
 				if strings.Contains(hay, tok) {
 					docFreq[tok]++
@@ -360,7 +377,7 @@ func (c *Catalog) Search(query, serverFilter string, includeSchema bool, limit i
 		results = results[:limit]
 	}
 
-	if includeSchema && len(results) > 0 {
+	if trackLoaded && includeSchema && len(results) > 0 {
 		c.mu.Lock()
 		for _, r := range results {
 			key := r.Server + "\x00" + r.Name

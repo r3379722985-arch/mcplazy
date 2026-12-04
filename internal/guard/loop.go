@@ -5,9 +5,12 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"sort"
 	"sync"
 	"time"
 )
+
+const maxLoopEntries = 2048
 
 // LoopDetector detects repeated identical tool invocations within a sliding time window.
 type LoopDetector struct {
@@ -63,6 +66,25 @@ func (d *LoopDetector) Check(server, tool string, args json.RawMessage, threshol
 			if len(list) == 0 || !list[len(list)-1].After(cutoff) {
 				delete(d.history, k)
 			}
+		}
+	}
+	if len(d.history) > maxLoopEntries {
+		type entry struct {
+			key  string
+			last time.Time
+		}
+		all := make([]entry, 0, len(d.history))
+		for k, list := range d.history {
+			var last time.Time
+			if len(list) > 0 {
+				last = list[len(list)-1]
+			}
+			all = append(all, entry{key: k, last: last})
+		}
+		sort.Slice(all, func(i, j int) bool { return all[i].last.Before(all[j].last) })
+		excess := len(all) - maxLoopEntries
+		for i := 0; i < excess; i++ {
+			delete(d.history, all[i].key)
 		}
 	}
 	return nil

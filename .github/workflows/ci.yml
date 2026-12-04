@@ -36,6 +36,8 @@ jobs:
         run: go vet ./...
 
       - name: Test (with race detector)
+        env:
+          CGO_ENABLED: "1"
         run: go test -v -race -count=1 ./...
 
       - name: Build binary

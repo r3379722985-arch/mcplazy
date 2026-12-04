@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/url"
 	"os"
 	"os/exec"
 	"path"
@@ -81,13 +82,15 @@ type Config struct {
 	Servers           map[string]ServerConfig `json:"mcpServers"`
 }
 
-// ServerConfig describes a single downstream stdio MCP server.
+// ServerConfig describes a single downstream MCP server (local stdio or remote Streamable HTTP).
 type ServerConfig struct {
 	Description      string            `json:"description,omitempty"`
-	Command          string            `json:"command"`
+	Command          string            `json:"command,omitempty"`
 	Args             []string          `json:"args,omitempty"`
 	Env              map[string]string `json:"env,omitempty"`
 	Dir              string            `json:"dir,omitempty"`
+	URL              string            `json:"url,omitempty"`
+	Headers          map[string]string `json:"headers,omitempty"`
 	Tags             []string          `json:"tags,omitempty"`
 	AllowTools       []string          `json:"allowTools,omitempty"`
 	DenyTools        []string          `json:"denyTools,omitempty"`
@@ -129,6 +132,19 @@ func (s ServerConfig) InheritEnvEnabled() bool {
 	return *s.InheritEnv
 }
 
+// IsRemote reports whether this server connects over Streamable HTTP instead of local stdio.
+func (s ServerConfig) IsRemote() bool {
+	return s.URL != ""
+}
+
+// Transport returns "http" for remote servers and "stdio" for local subprocess servers.
+func (s ServerConfig) Transport() string {
+	if s.IsRemote() {
+		return "http"
+	}
+	return "stdio"
+}
+
 // ExpandEnvString expands ${VAR} and ${VAR:-default} placeholders using os.LookupEnv.
 func ExpandEnvString(s string) string {
 	if !strings.Contains(s, "${") {
@@ -164,7 +180,7 @@ func ExpandEnvString(s string) string {
 
 // SameLaunchSpec reports whether two ServerConfigs spawn the exact same OS process.
 func (s ServerConfig) SameLaunchSpec(other ServerConfig) bool {
-	if s.Command != other.Command || s.Dir != other.Dir || s.InheritEnvEnabled() != other.InheritEnvEnabled() {
+	if s.Command != other.Command || s.Dir != other.Dir || s.URL != other.URL || s.InheritEnvEnabled() != other.InheritEnvEnabled() {
 		return false
 	}
 	if len(s.Args) != len(other.Args) {
@@ -180,6 +196,14 @@ func (s ServerConfig) SameLaunchSpec(other ServerConfig) bool {
 	}
 	for k, v := range s.Env {
 		if ov, ok := other.Env[k]; !ok || ov != v {
+			return false
+		}
+	}
+	if len(s.Headers) != len(other.Headers) {
+		return false
+	}
+	for k, v := range s.Headers {
+		if ov, ok := other.Headers[k]; !ok || ov != v {
 			return false
 		}
 	}
@@ -276,8 +300,19 @@ func (c *Config) ApplyDefaults(baseDir string) {
 		c.SpillDir = filepath.Join(baseDir, c.SpillDir)
 	}
 	for name, srv := range c.Servers {
-		srv.Command = ExpandEnvString(srv.Command)
-		srv.Dir = ExpandEnvString(srv.Dir)
+		srv.Command = strings.TrimSpace(ExpandEnvString(srv.Command))
+		srv.Dir = strings.TrimSpace(ExpandEnvString(srv.Dir))
+		if srv.Dir != "" && !filepath.IsAbs(srv.Dir) && baseDir != "" && baseDir != "." {
+			srv.Dir = filepath.Join(baseDir, srv.Dir)
+		}
+		srv.URL = strings.TrimSpace(ExpandEnvString(srv.URL))
+		if len(srv.Headers) > 0 {
+			expandedHeaders := make(map[string]string, len(srv.Headers))
+			for k, v := range srv.Headers {
+				expandedHeaders[k] = ExpandEnvString(v)
+			}
+			srv.Headers = expandedHeaders
+		}
 		if len(srv.Args) > 0 {
 			expandedArgs := make([]string, len(srv.Args))
 			for i, a := range srv.Args {
@@ -341,11 +376,23 @@ func (c *Config) Validate() error {
 		if name == "" {
 			return errors.New("config: server name cannot be empty")
 		}
+		if name == "*" {
+			return errors.New(`config: server name "*" is reserved`)
+		}
 		if srv.Disabled {
 			continue
 		}
-		if srv.Command == "" {
-			return fmt.Errorf("config: server %q missing command", name)
+		if srv.Command == "" && srv.URL == "" {
+			return fmt.Errorf("config: server %q must specify either command or url", name)
+		}
+		if srv.Command != "" && srv.URL != "" {
+			return fmt.Errorf("config: server %q cannot specify both command and url", name)
+		}
+		if srv.URL != "" {
+			u, err := url.ParseRequestURI(srv.URL)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				return fmt.Errorf("config: server %q has invalid http/https url %q", name, srv.URL)
+			}
 		}
 		if srv.MaxConcurrent < 0 {
 			return fmt.Errorf("config: server %q maxConcurrent cannot be negative", name)
@@ -386,6 +433,17 @@ func (c *Config) Check() []CheckResult {
 		res := CheckResult{
 			Server:  name,
 			Command: srv.Command,
+		}
+		if srv.IsRemote() {
+			u, err := url.ParseRequestURI(srv.URL)
+			if err != nil || (u.Scheme != "http" && u.Scheme != "https") || u.Host == "" {
+				res.Error = fmt.Sprintf("invalid url %q", srv.URL)
+			} else {
+				res.Path = srv.URL
+				res.OK = true
+			}
+			results = append(results, res)
+			continue
 		}
 		if srv.Dir != "" {
 			info, err := os.Stat(srv.Dir)

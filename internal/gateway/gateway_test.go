@@ -10,6 +10,7 @@ import (
 	"strings"
 	"sync"
 	"testing"
+	"time"
 
 	"github.com/r3379722985-arch/mcplazy/internal/config"
 	"github.com/r3379722985-arch/mcplazy/internal/jsonrpc"
@@ -37,7 +38,7 @@ func TestHelperProcess(t *testing.T) {
 			resp, _ := jsonrpc.NewResponse(msg.ID, map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "gw-mock", "version": "0.4.3"},
+				"serverInfo":      map[string]any{"name": "gw-mock", "version": "0.7.9"},
 			})
 			_ = writer.WriteMessage(resp)
 		case "tools/list":
@@ -99,6 +100,9 @@ func TestHelperProcess(t *testing.T) {
 			}
 			_ = json.Unmarshal(msg.Params, &p)
 			text := "pong"
+			if p.Name == "slow_tool" {
+				time.Sleep(3 * time.Second)
+			}
 			if p.Name == "secret_blob" {
 				text = "leaked=ghp_1234567890abcdefghijklmnop " + strings.Repeat("payload-line-", 200)
 			}
@@ -280,4 +284,62 @@ func TestGatewayConcurrentReloadConfig(t *testing.T) {
 		}()
 	}
 	wg.Wait()
+}
+
+func TestGatewayStdioNotificationsCancelledAbortsInFlightRequest(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfg := &config.Config{
+		CachePath: filepath.Join(tmpDir, "tools_cache.json"),
+		Servers: map[string]config.ServerConfig{
+			"demo": {
+				Command: os.Args[0],
+				Args:    []string{"-test.run=TestHelperProcess", "--"},
+				Env:     map[string]string{"GO_WANT_GW_MOCK": "1"},
+			},
+		},
+	}
+	cfg.ApplyDefaults(tmpDir)
+
+	var stderr bytes.Buffer
+	gw := New(cfg, &stderr)
+	defer gw.Close()
+
+	inR, inW := io.Pipe()
+	outR, outW := io.Pipe()
+	done := make(chan error, 1)
+	go func() {
+		err := gw.ServeStdio(context.Background(), inR, outW)
+		_ = outW.Close()
+		done <- err
+	}()
+
+	reader := jsonrpc.NewReader(outR)
+	// Warm up demo first so slow_tool starts immediately.
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":1,"method":"tools/call","params":{"name":"invoke_tool","arguments":{"server":"demo","tool":"ping_tool","arguments":{}}}}`+"\n")
+	if _, err := reader.ReadMessage(); err != nil {
+		t.Fatalf("warmup read: %v", err)
+	}
+
+	// Send slow_tool (id=2), cancel it immediately, then send ping (id=3) -> must get id=3 promptly without id=2!
+	start := time.Now()
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":2,"method":"tools/call","params":{"name":"invoke_tool","arguments":{"server":"demo","tool":"slow_tool","arguments":{}}}}`+"\n")
+	time.Sleep(80 * time.Millisecond)
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","method":"notifications/cancelled","params":{"requestId":2,"reason":"user cancelled"}}`+"\n")
+	_, _ = io.WriteString(inW, `{"jsonrpc":"2.0","id":3,"method":"ping"}`+"\n")
+
+	resp, err := reader.ReadMessage()
+	if err != nil {
+		t.Fatalf("read after cancel: %v", err)
+	}
+	if string(resp.ID) != "3" {
+		t.Fatalf("expected response for id=3 (cancelled id=2 suppressed), got id=%s", resp.ID)
+	}
+	if time.Since(start) > 1500*time.Millisecond {
+		t.Fatalf("expected fast cancellation response, took %v", time.Since(start))
+	}
+
+	_ = inW.Close()
+	if err := <-done; err != nil {
+		t.Fatalf("ServeStdio exit err: %v", err)
+	}
 }

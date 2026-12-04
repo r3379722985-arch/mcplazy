@@ -32,6 +32,7 @@ const (
 // ServerStats holds runtime metrics for a single downstream server.
 type ServerStats struct {
 	Name             string       `json:"name"`
+	Transport        string       `json:"transport"`
 	State            ServerState  `json:"state"`
 	KeepWarm         bool         `json:"keep_warm,omitempty"`
 	CircuitState     CircuitState `json:"circuit_state"`
@@ -64,8 +65,9 @@ type managedServer struct {
 	cfg  config.ServerConfig
 
 	mu           sync.Mutex
+	retired      bool
 	state        ServerState
-	proc         *Process
+	proc         Client
 	waitCh       chan struct{} // always non-nil while state is StateStarting or StateStopping
 	slotCh       chan struct{} // closed and replaced whenever inFlight decrements
 	inFlight     int
@@ -104,6 +106,9 @@ type Pool struct {
 	stopCh     chan struct{}
 	stopOnce   sync.Once
 	wg         sync.WaitGroup
+
+	onChangeMu sync.RWMutex
+	onChange   func()
 }
 
 // New creates a Pool and starts its background idle reaper.
@@ -133,6 +138,22 @@ func New(cfg *config.Config, stderrSink io.Writer) *Pool {
 	return p
 }
 
+// SetOnChange registers an optional callback invoked outside pool locks when server states change.
+func (p *Pool) SetOnChange(fn func()) {
+	p.onChangeMu.Lock()
+	p.onChange = fn
+	p.onChangeMu.Unlock()
+}
+
+func (p *Pool) notifyChange() {
+	p.onChangeMu.RLock()
+	fn := p.onChange
+	p.onChangeMu.RUnlock()
+	if fn != nil {
+		fn()
+	}
+}
+
 // Reload applies updated server definitions without restarting the gateway.
 // Unchanged servers preserve running connections; removed/disabled/reconfigured servers are stopped.
 func (p *Pool) Reload(cfg *config.Config) (added, updated, removed []string) {
@@ -143,6 +164,7 @@ func (p *Pool) Reload(cfg *config.Config) (added, updated, removed []string) {
 	p.maxRunning = cfg.MaxRunningServers
 
 	var toStop []*managedServer
+	replaced := make(map[string]struct{})
 	for name, oldMS := range p.servers {
 		newSC, exists := cfg.Servers[name]
 		if !exists || newSC.Disabled {
@@ -151,10 +173,14 @@ func (p *Pool) Reload(cfg *config.Config) (added, updated, removed []string) {
 			removed = append(removed, name)
 			continue
 		}
-		if !oldMS.cfg.SameLaunchSpec(newSC) {
+		oldMS.mu.Lock()
+		sameSpec := oldMS.cfg.SameLaunchSpec(newSC)
+		oldMS.mu.Unlock()
+		if !sameSpec {
 			delete(p.servers, name)
 			toStop = append(toStop, oldMS)
 			p.servers[name] = newManagedServer(name, newSC)
+			replaced[name] = struct{}{}
 			updated = append(updated, name)
 		}
 	}
@@ -162,6 +188,9 @@ func (p *Pool) Reload(cfg *config.Config) (added, updated, removed []string) {
 	var inPlace []*managedServer
 	for name, newSC := range cfg.Servers {
 		if newSC.Disabled {
+			continue
+		}
+		if _, justReplaced := replaced[name]; justReplaced {
 			continue
 		}
 		if existing, exists := p.servers[name]; exists {
@@ -184,8 +213,14 @@ func (p *Pool) Reload(cfg *config.Config) (added, updated, removed []string) {
 		ms.mu.Unlock()
 	}
 
-	// Stop removed/replaced servers outside p.mu.
+	// Mark removed/replaced servers retired and wake any slot waiters before stopping them,
+	// so concurrent acquire() calls never spawn orphaned processes on a retired managedServer.
 	for _, oldMS := range toStop {
+		oldMS.mu.Lock()
+		oldMS.retired = true
+		close(oldMS.slotCh)
+		oldMS.slotCh = make(chan struct{})
+		oldMS.mu.Unlock()
 		p.stopManaged(oldMS)
 	}
 
@@ -197,6 +232,7 @@ func (p *Pool) Reload(cfg *config.Config) (added, updated, removed []string) {
 	sort.Strings(added)
 	sort.Strings(updated)
 	sort.Strings(removed)
+	p.notifyChange()
 	return added, updated, removed
 }
 
@@ -250,26 +286,35 @@ func (p *Pool) Call(ctx context.Context, serverName, method string, params any) 
 		return nil, fmt.Errorf("unknown server %q", serverName)
 	}
 
-	proc, callTimeout, isProbe, err := p.acquire(ctx, ms)
-	if err != nil {
-		return nil, err
+	for attempt := 0; attempt < 2; attempt++ {
+		proc, callTimeout, isProbe, err := p.acquire(ctx, ms)
+		if err != nil {
+			return nil, err
+		}
+
+		callCtx, cancel := context.WithTimeout(ctx, callTimeout)
+		res, callErr := proc.Call(callCtx, method, params)
+		timedOutErr := callCtx.Err()
+		cancel()
+
+		// Remote HTTP session expiry (HTTP 404 before execution): transparently re-initialize once without tripping breaker.
+		if attempt == 0 && errors.Is(callErr, errSessionExpired) && ctx.Err() == nil && !p.closed.Load() {
+			p.release(ms, proc, false, isProbe, false, true)
+			continue
+		}
+
+		// Classify outcome for circuit breaker: only genuine infrastructure failures (crash/timeout) trip it.
+		// Intentional gateway stops (stop_server / reload / Close) and caller cancels never trip the breaker.
+		serverTimedOut := callErr != nil && ctx.Err() == nil && errors.Is(timedOutErr, context.DeadlineExceeded)
+		var rpcErr *jsonrpc.Error
+		isAppError := callErr != nil && errors.As(callErr, &rpcErr)
+		isNonInfraAbort := callErr != nil && (ctx.Err() != nil || proc.ClosedByGateway() || p.closed.Load())
+		isInfraFailure := callErr != nil && !isAppError && !isNonInfraAbort
+
+		p.release(ms, proc, serverTimedOut, isProbe, isInfraFailure, isNonInfraAbort)
+		return res, callErr
 	}
-
-	callCtx, cancel := context.WithTimeout(ctx, callTimeout)
-	defer cancel()
-
-	res, callErr := proc.Call(callCtx, method, params)
-
-	// Classify outcome for circuit breaker: only genuine infrastructure failures (crash/timeout) trip it.
-	// Intentional gateway stops (stop_server / reload / Close) and caller cancels never trip the breaker.
-	serverTimedOut := callErr != nil && ctx.Err() == nil && errors.Is(callCtx.Err(), context.DeadlineExceeded)
-	var rpcErr *jsonrpc.Error
-	isAppError := callErr != nil && errors.As(callErr, &rpcErr)
-	isNonInfraAbort := callErr != nil && (ctx.Err() != nil || proc.ClosedByGateway() || p.closed.Load())
-	isInfraFailure := callErr != nil && !isAppError && !isNonInfraAbort
-
-	p.release(ms, proc, serverTimedOut, isProbe, isInfraFailure, isNonInfraAbort)
-	return res, callErr
+	return nil, errors.New("unreachable")
 }
 
 // evictLRUIfNeeded ensures active server count stays within maxRunning (or strictly below if inclusive=false).
@@ -297,7 +342,7 @@ func (p *Pool) evictLRUIfNeeded(exclude *managedServer, inclusive bool) error {
 
 		for _, ms := range candidates {
 			ms.mu.Lock()
-			if ms.state == StateRunning || ms.state == StateStarting {
+			if !ms.cfg.IsRemote() && (ms.state == StateRunning || ms.state == StateStarting) {
 				activeCount++
 				if ms != exclude && ms.state == StateRunning && ms.inFlight == 0 && !ms.cfg.KeepWarm && ms.proc != nil {
 					if victim == nil || ms.lastActiveAt.Before(oldest) {
@@ -340,12 +385,13 @@ func (p *Pool) evictLRUIfNeeded(exclude *managedServer, inclusive bool) error {
 		victim.waitCh = nil
 		close(waitCh)
 		victim.mu.Unlock()
+		p.notifyChange()
 	}
 }
 
 // acquire guarantees single-flight cold start, circuit-breaker enforcement on every wake-up,
 // concurrency limiting, LRU budget enforcement, and safe shutdown.
-func (p *Pool) acquire(ctx context.Context, ms *managedServer) (*Process, time.Duration, bool, error) {
+func (p *Pool) acquire(ctx context.Context, ms *managedServer) (Client, time.Duration, bool, error) {
 	probeHeld := false
 	cancelProbe := func() {
 		if probeHeld {
@@ -363,6 +409,11 @@ func (p *Pool) acquire(ctx context.Context, ms *managedServer) (*Process, time.D
 		}
 
 		ms.mu.Lock()
+		if ms.retired {
+			ms.breaker.onCancel(probeHeld)
+			ms.mu.Unlock()
+			return nil, 0, false, fmt.Errorf("server %q was reloaded or removed", ms.name)
+		}
 		if !probeHeld {
 			isProbe, cbErr := ms.breaker.allow(ms.name, time.Now(), ms.cfg.CircuitThreshold)
 			if cbErr != nil {
@@ -395,10 +446,13 @@ func (p *Pool) acquire(ctx context.Context, ms *managedServer) (*Process, time.D
 				ms.mu.Unlock()
 				return proc, timeout, probeHeld, nil
 			}
-			// Process died unexpectedly; clean up and fall through to restart.
+			// Process exited or expired; clean up and fall through to restart.
+			crashed := ms.proc != nil && !ms.proc.ClosedByGateway()
 			ms.proc = nil
 			ms.state = StateStopped
-			ms.crashes++
+			if crashed {
+				ms.crashes++
+			}
 			ms.mu.Unlock()
 			continue
 
@@ -424,32 +478,45 @@ func (p *Pool) acquire(ctx context.Context, ms *managedServer) (*Process, time.D
 			}
 			ms.mu.Unlock()
 
-			// Serialize cold-start budget checks so concurrent cold starts never exceed maxRunningServers.
+			// Serialize cold-start budget checks so concurrent local cold starts never exceed maxRunningServers.
 			p.startMu.Lock()
 			if p.closed.Load() {
 				p.startMu.Unlock()
 				cancelProbe()
 				return nil, 0, false, ErrPoolClosed
 			}
-			// Another goroutine may have started this server while we waited for
-			// startMu. Re-check before evicting: a concurrently starting server
-			// counts toward the active budget, which could otherwise make the
-			// eviction look for a non-existent victim and fail this cold start.
+			// Re-check state before evicting: if another caller already started this server while we waited
+			// on startMu, fall through to the StateStarting/StateRunning path instead of counting ms against budget.
 			ms.mu.Lock()
+			if ms.retired {
+				ms.breaker.onCancel(probeHeld)
+				ms.mu.Unlock()
+				p.startMu.Unlock()
+				return nil, 0, false, fmt.Errorf("server %q was reloaded or removed", ms.name)
+			}
 			if ms.state != StateStopped {
 				ms.mu.Unlock()
 				p.startMu.Unlock()
 				continue
 			}
+			isRemote := ms.cfg.IsRemote()
 			ms.mu.Unlock()
 
-			if err := p.evictLRUIfNeeded(ms, false); err != nil {
-				p.startMu.Unlock()
-				cancelProbe()
-				return nil, 0, false, err
+			if !isRemote {
+				if err := p.evictLRUIfNeeded(ms, false); err != nil {
+					p.startMu.Unlock()
+					cancelProbe()
+					return nil, 0, false, err
+				}
 			}
 
 			ms.mu.Lock()
+			if ms.retired {
+				ms.breaker.onCancel(probeHeld)
+				ms.mu.Unlock()
+				p.startMu.Unlock()
+				return nil, 0, false, fmt.Errorf("server %q was reloaded or removed", ms.name)
+			}
 			if !probeHeld {
 				isProbe, cbErr := ms.breaker.allow(ms.name, time.Now(), ms.cfg.CircuitThreshold)
 				if cbErr != nil {
@@ -479,7 +546,7 @@ func (p *Pool) acquire(ctx context.Context, ms *managedServer) (*Process, time.D
 			// Tie startup context to both caller ctx and pool shutdown ctx.
 			startCtx, cancel := context.WithCancel(ctx)
 			stopCancel := context.AfterFunc(p.baseCtx, cancel)
-			proc, err := StartProcess(startCtx, ms.name, cfgSnap, p.stderrSink)
+			proc, err := StartClient(startCtx, ms.name, cfgSnap, p.stderrSink)
 			stopCancel()
 			cancel()
 
@@ -496,13 +563,17 @@ func (p *Pool) acquire(ctx context.Context, ms *managedServer) (*Process, time.D
 				ms.mu.Unlock()
 				return nil, 0, false, err
 			}
-			if p.closed.Load() {
+			if p.closed.Load() || ms.retired {
+				retired := ms.retired
 				ms.state = StateStopped
 				ms.waitCh = nil
 				ms.breaker.onCancel(probeHeld)
 				close(waitCh)
 				ms.mu.Unlock()
 				proc.Close()
+				if retired {
+					return nil, 0, false, fmt.Errorf("server %q was reloaded or removed", ms.name)
+				}
 				return nil, 0, false, ErrPoolClosed
 			}
 			ms.proc = proc
@@ -517,24 +588,32 @@ func (p *Pool) acquire(ctx context.Context, ms *managedServer) (*Process, time.D
 			ms.mu.Unlock()
 
 			go p.watchCrash(ms, proc)
+			p.notifyChange()
 			return proc, timeout, probeHeld, nil
 		}
 	}
 }
 
-func (p *Pool) watchCrash(ms *managedServer, proc *Process) {
+func (p *Pool) watchCrash(ms *managedServer, proc Client) {
 	<-proc.Done()
+	changed := false
 	ms.mu.Lock()
-	defer ms.mu.Unlock()
 	if ms.proc == proc && ms.state == StateRunning {
 		ms.proc = nil
 		ms.state = StateStopped
-		ms.crashes++
+		if !proc.ClosedByGateway() {
+			ms.crashes++
+		}
+		changed = true
+	}
+	ms.mu.Unlock()
+	if changed {
+		p.notifyChange()
 	}
 }
 
-func (p *Pool) release(ms *managedServer, proc *Process, timedOut, isProbe, isInfraFailure, isCallerCancel bool) {
-	var toKill *Process
+func (p *Pool) release(ms *managedServer, proc Client, timedOut, isProbe, isInfraFailure, isCallerCancel bool) {
+	var toKill Client
 	var waitCh chan struct{}
 
 	now := time.Now()
@@ -572,6 +651,7 @@ func (p *Pool) release(ms *managedServer, proc *Process, timedOut, isProbe, isIn
 		ms.waitCh = nil
 		close(waitCh)
 		ms.mu.Unlock()
+		p.notifyChange()
 	}
 }
 
@@ -615,6 +695,7 @@ func (p *Pool) reapIdle(now time.Time) {
 		ms.waitCh = nil
 		close(waitCh)
 		ms.mu.Unlock()
+		p.notifyChange()
 	}
 }
 
@@ -643,6 +724,7 @@ func (p *Pool) StopIfIdle(name string) {
 	ms.waitCh = nil
 	close(waitCh)
 	ms.mu.Unlock()
+	p.notifyChange()
 }
 
 // StopServer explicitly shuts down a single server if running (even if keepWarm) and resets its circuit breaker.
@@ -688,6 +770,7 @@ func (p *Pool) stopManaged(ms *managedServer) {
 			ms.waitCh = nil
 			close(waitCh)
 			ms.mu.Unlock()
+			p.notifyChange()
 			return
 		}
 	}
@@ -709,17 +792,14 @@ func (p *Pool) Stats() []ServerStats {
 			t := ms.lastActiveAt
 			lastActive = &t
 		}
-		var memBytes uint64
-		var memMB float64
-		if ms.state == StateRunning && ms.proc != nil {
-			memBytes = ms.proc.MemoryBytes()
-			if memBytes > 0 {
-				memMB = math.Round(float64(memBytes)/(1024*1024)*100) / 100
-			}
+		var proc Client
+		if ms.state == StateRunning {
+			proc = ms.proc
 		}
 		cbState, cbTrips, cbUntil := ms.breaker.snapshot(now)
-		out = append(out, ServerStats{
+		st := ServerStats{
 			Name:             ms.name,
+			Transport:        ms.cfg.Transport(),
 			State:            ms.state,
 			KeepWarm:         ms.cfg.KeepWarm,
 			CircuitState:     cbState,
@@ -731,11 +811,19 @@ func (p *Pool) Stats() []ServerStats {
 			LRUEvictions:     ms.lruEvictions,
 			Crashes:          ms.crashes,
 			TotalCalls:       ms.totalCalls,
-			MemoryBytes:      memBytes,
-			MemoryMB:         memMB,
 			LastActiveAt:     lastActive,
-		})
+		}
 		ms.mu.Unlock()
+
+		// Sample OS memory footprint outside ms.mu so frequent /api/state polls never block calls.
+		if proc != nil {
+			memBytes := proc.MemoryBytes()
+			if memBytes > 0 {
+				st.MemoryBytes = memBytes
+				st.MemoryMB = math.Round(float64(memBytes)/(1024*1024)*100) / 100
+			}
+		}
+		out = append(out, st)
 	}
 	return out
 }

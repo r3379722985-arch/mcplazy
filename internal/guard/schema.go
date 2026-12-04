@@ -39,6 +39,9 @@ func ValidateArguments(schemaRaw, argsRaw json.RawMessage) error {
 	if len(aTrim) == 0 {
 		aTrim = []byte("{}")
 	}
+	if !json.Valid(aTrim) {
+		return errors.New("invalid arguments JSON")
+	}
 	argsVal, err := decodeWithNumber(aTrim)
 	if err != nil {
 		return fmt.Errorf("invalid arguments JSON: %w", err)
@@ -245,8 +248,9 @@ func validateNode(path string, root, schema map[string]any, val any, depth int, 
 
 		props, _ := schema["properties"].(map[string]any)
 		type compiledPattern struct {
-			re     *regexp.Regexp
-			schema map[string]any
+			re       *regexp.Regexp
+			schema   map[string]any
+			disallow bool
 		}
 		var compiledPats []compiledPattern
 		if patProps, ok := schema["patternProperties"].(map[string]any); ok && len(patProps) > 0 {
@@ -260,8 +264,14 @@ func validateNode(path string, root, schema map[string]any, val any, depth int, 
 				if err != nil {
 					continue
 				}
-				psMap, _ := patProps[pat].(map[string]any)
-				compiledPats = append(compiledPats, compiledPattern{re: re, schema: psMap})
+				switch ps := patProps[pat].(type) {
+				case map[string]any:
+					compiledPats = append(compiledPats, compiledPattern{re: re, schema: ps})
+				case bool:
+					compiledPats = append(compiledPats, compiledPattern{re: re, disallow: !ps})
+				default:
+					compiledPats = append(compiledPats, compiledPattern{re: re})
+				}
 			}
 		}
 
@@ -279,14 +289,21 @@ func validateNode(path string, root, schema map[string]any, val any, depth int, 
 			matchedKnown := false
 			if propSchema, exists := props[k]; exists {
 				matchedKnown = true
-				if psMap, ok := propSchema.(map[string]any); ok {
-					validateNode(childPath, root, psMap, propVal, depth+1, errs)
+				switch ps := propSchema.(type) {
+				case map[string]any:
+					validateNode(childPath, root, ps, propVal, depth+1, errs)
+				case bool:
+					if !ps {
+						addErr(errs, fmt.Sprintf("%s: property %q is disallowed by schema", path, k))
+					}
 				}
 			}
 			for _, cp := range compiledPats {
 				if cp.re.MatchString(k) {
 					matchedKnown = true
-					if cp.schema != nil {
+					if cp.disallow {
+						addErr(errs, fmt.Sprintf("%s: property %q is disallowed by schema", path, k))
+					} else if cp.schema != nil {
 						validateNode(childPath, root, cp.schema, propVal, depth+1, errs)
 					}
 				}
@@ -310,12 +327,17 @@ func validateNode(path string, root, schema map[string]any, val any, depth int, 
 		if maxI, ok := toFloat(schema["maxItems"]); ok && float64(len(v)) > maxI {
 			addErr(errs, fmt.Sprintf("%s: array length %d exceeds maxItems %g", path, len(v), maxI))
 		}
-		if itemSchema, ok := schema["items"].(map[string]any); ok {
+		switch itemSchema := schema["items"].(type) {
+		case map[string]any:
 			for idx, elem := range v {
 				if len(*errs) >= maxSchemaErrors {
 					return
 				}
 				validateNode(fmt.Sprintf("%s[%d]", path, idx), root, itemSchema, elem, depth+1, errs)
+			}
+		case bool:
+			if !itemSchema && len(v) > 0 {
+				addErr(errs, fmt.Sprintf("%s: array items are disallowed by schema", path))
 			}
 		}
 	}

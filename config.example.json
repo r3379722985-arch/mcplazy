@@ -35,6 +35,15 @@
       "idleTimeout": "3m",
       "allowTools": ["get_*", "list_*", "search_*", "create_issue"],
       "maxConcurrent": 2
+    },
+    "remote_docs": {
+      "description": "Remote Streamable HTTP MCP server example",
+      "url": "https://example.com/mcp",
+      "headers": {
+        "Authorization": "Bearer ${REMOTE_MCP_TOKEN:-replace_me}"
+      },
+      "tags": ["docs", "remote"],
+      "disabled": true
     }
   }
 }

@@ -3,9 +3,11 @@
 package pool
 
 import (
+	"context"
 	"os/exec"
 	"strconv"
 	"syscall"
+	"time"
 	"unsafe"
 )
 
@@ -14,7 +16,8 @@ const (
 	processTerminate                = 0x0001
 	processSetQuota                 = 0x0100
 	processQueryLimitedInformation  = 0x1000
-	jobObjectExtendedLimitInfoClass = 9
+	jobObjectBasicProcessIdListClass = 3
+	jobObjectExtendedLimitInfoClass  = 9
 	jobObjectLimitKillOnJobClose    = 0x00002000
 )
 
@@ -23,6 +26,7 @@ var (
 	psapiDLL                 = syscall.NewLazyDLL("psapi.dll")
 	procCreateJobObjectW     = kernel32.NewProc("CreateJobObjectW")
 	procSetInfoJobObject     = kernel32.NewProc("SetInformationJobObject")
+	procQueryInfoJobObject   = kernel32.NewProc("QueryInformationJobObject")
 	procAssignProcessToJob   = kernel32.NewProc("AssignProcessToJobObject")
 	procTerminateJobObject   = kernel32.NewProc("TerminateJobObject")
 	procGetProcessMemoryInfo = psapiDLL.NewProc("GetProcessMemoryInfo")
@@ -133,18 +137,26 @@ func (c *procControl) killTree(cmd *exec.Cmd, reaped bool) {
 		return
 	}
 	pid := strconv.Itoa(cmd.Process.Pid)
-	tk := exec.Command("taskkill", "/T", "/F", "/PID", pid)
+	ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+	defer cancel()
+	tk := exec.CommandContext(ctx, "taskkill", "/T", "/F", "/PID", pid)
 	tk.SysProcAttr = &syscall.SysProcAttr{CreationFlags: createNoWindow}
 	if err := tk.Run(); err != nil {
 		_ = cmd.Process.Kill()
 	}
 }
 
-func (c *procControl) memoryBytes(cmd *exec.Cmd) uint64 {
-	if cmd == nil || cmd.Process == nil {
+type jobObjectBasicProcessIdList struct {
+	NumberOfAssignedProcesses uint32
+	NumberOfProcessIdsInList  uint32
+	ProcessIdList             [64]uintptr
+}
+
+func queryPIDMemoryBytes(pid uint32) uint64 {
+	if pid == 0 {
 		return 0
 	}
-	hProc, err := syscall.OpenProcess(processQueryLimitedInformation, false, uint32(cmd.Process.Pid))
+	hProc, err := syscall.OpenProcess(processQueryLimitedInformation, false, pid)
 	if err != nil {
 		return 0
 	}
@@ -161,6 +173,38 @@ func (c *procControl) memoryBytes(cmd *exec.Cmd) uint64 {
 		return 0
 	}
 	return uint64(pmc.WorkingSetSize)
+}
+
+func (c *procControl) memoryBytes(cmd *exec.Cmd) uint64 {
+	// Sum WorkingSetSize across every process in the Job Object (captures npx -> cmd -> node trees).
+	if c != nil && c.job != 0 {
+		var list jobObjectBasicProcessIdList
+		var retLen uint32
+		r1, _, _ := procQueryInfoJobObject.Call(
+			uintptr(c.job),
+			uintptr(jobObjectBasicProcessIdListClass),
+			uintptr(unsafe.Pointer(&list)),
+			unsafe.Sizeof(list),
+			uintptr(unsafe.Pointer(&retLen)),
+		)
+		if (r1 != 0 || list.NumberOfProcessIdsInList > 0) && list.NumberOfProcessIdsInList > 0 {
+			n := int(list.NumberOfProcessIdsInList)
+			if n > len(list.ProcessIdList) {
+				n = len(list.ProcessIdList)
+			}
+			var total uint64
+			for i := 0; i < n; i++ {
+				total += queryPIDMemoryBytes(uint32(list.ProcessIdList[i]))
+			}
+			if total > 0 {
+				return total
+			}
+		}
+	}
+	if cmd == nil || cmd.Process == nil {
+		return 0
+	}
+	return queryPIDMemoryBytes(uint32(cmd.Process.Pid))
 }
 
 func (c *procControl) close() {

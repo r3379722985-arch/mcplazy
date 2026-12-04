@@ -3,10 +3,12 @@
 package pool
 
 import (
+	"context"
 	"os/exec"
 	"strconv"
 	"strings"
 	"syscall"
+	"time"
 )
 
 type procControl struct {
@@ -39,7 +41,9 @@ func (c *procControl) memoryBytes(cmd *exec.Cmd) uint64 {
 	if cmd == nil || cmd.Process == nil {
 		return 0
 	}
-	out, err := exec.Command("ps", "-o", "rss=", "-p", strconv.Itoa(cmd.Process.Pid)).Output()
+	ctx, cancel := context.WithTimeout(context.Background(), 2*time.Second)
+	defer cancel()
+	out, err := exec.CommandContext(ctx, "ps", "-o", "rss=", "-p", strconv.Itoa(cmd.Process.Pid)).Output()
 	if err != nil {
 		return 0
 	}

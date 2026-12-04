@@ -83,7 +83,7 @@ var secretRules = []secretRule{
 // Stats holds cumulative runtime counters for schema validation and output protection.
 type Stats struct {
 	ValidationRejects int64 `json:"validation_rejects"`
-	LoopBlocks        int64 `json:"loop_blocks,omitempty"`
+	LoopBlocks        int64 `json:"loop_blocks"`
 	Redactions        int64 `json:"secret_redactions"`
 	Spills            int64 `json:"output_spills"`
 	BytesSpilled      int64 `json:"bytes_spilled"`
@@ -210,6 +210,26 @@ func redactJSONValue(v any) (any, int) {
 	default:
 		return v, 0
 	}
+}
+
+// RedactJSON redacts high-confidence secret values inside JSON string nodes without breaking JSON syntax.
+func RedactJSON(raw json.RawMessage) (json.RawMessage, int) {
+	if len(bytes.TrimSpace(raw)) == 0 {
+		return raw, 0
+	}
+	decoded, err := decodeWithNumber(raw)
+	if err != nil {
+		return raw, 0
+	}
+	redacted, count := redactJSONValue(decoded)
+	if count == 0 {
+		return raw, 0
+	}
+	reencoded, err := marshalNoEscape(redacted)
+	if err != nil {
+		return raw, 0
+	}
+	return reencoded, count
 }
 
 // ProcessOutput applies secret redaction (JSON-aware, no HTML escaping) and spills oversized payloads to disk.

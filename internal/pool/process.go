@@ -190,7 +190,7 @@ func StartProcess(ctx context.Context, name string, cfg config.ServerConfig, std
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "mcplazy",
-			"version": "0.4.3",
+			"version": "0.7.9",
 		},
 	}
 	if _, err := p.Call(initCtx, "initialize", initParams); err != nil {
@@ -261,6 +261,11 @@ func (p *Process) readLoop(r io.Reader) {
 			}
 			return
 		}
+		if msg.IsRequest() {
+			// Respond to server-initiated JSON-RPC requests asynchronously so readLoop never blocks on stdin.
+			go p.handleServerRequest(msg)
+			continue
+		}
 		if !msg.IsResponse() {
 			// Ignore server-initiated notifications.
 			continue
@@ -279,6 +284,21 @@ func (p *Process) readLoop(r io.Reader) {
 			ch <- msg
 			close(ch)
 		}
+	}
+}
+
+func (p *Process) handleServerRequest(msg *jsonrpc.Message) {
+	if p.dead.Load() {
+		return
+	}
+	var resp *jsonrpc.Message
+	if msg.Method == "ping" {
+		resp, _ = jsonrpc.NewResponse(msg.ID, map[string]any{})
+	} else {
+		resp = jsonrpc.NewErrorResponse(msg.ID, jsonrpc.CodeMethodNotFound, fmt.Sprintf("client does not support server request %q", msg.Method))
+	}
+	if resp != nil {
+		_ = p.writer.WriteMessage(resp)
 	}
 }
 
@@ -396,6 +416,16 @@ func (p *Process) Call(ctx context.Context, method string, params any) (json.Raw
 		p.mu.Lock()
 		delete(p.pending, id)
 		p.mu.Unlock()
+		// Per MCP cancellation spec, notify downstream stdio server (never cancel initialize).
+		if method != "initialize" && !p.dead.Load() {
+			reason := ctx.Err().Error()
+			go func(reqID int64, r string) {
+				_ = p.Notify("notifications/cancelled", map[string]any{
+					"requestId": reqID,
+					"reason":    r,
+				})
+			}(id, reason)
+		}
 		return nil, fmt.Errorf("call %s.%s timed out: %w", p.name, method, ctx.Err())
 	}
 }

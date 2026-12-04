@@ -56,14 +56,30 @@ func (m *Message) IsNotification() bool {
 	return m.Method != "" && len(bytes.TrimSpace(m.ID)) == 0
 }
 
+// IsRequest returns true if the message has both a method and a non-empty id.
+func (m *Message) IsRequest() bool {
+	return m.Method != "" && len(bytes.TrimSpace(m.ID)) > 0
+}
+
 // IsResponse returns true if the message has no method and carries a result or error.
 func (m *Message) IsResponse() bool {
 	return m.Method == "" && (len(m.Result) > 0 || m.Error != nil)
 }
 
+// MarshalNoEscape encodes v as compact JSON without escaping '<', '>', or '&'.
+func MarshalNoEscape(v any) ([]byte, error) {
+	var buf bytes.Buffer
+	enc := json.NewEncoder(&buf)
+	enc.SetEscapeHTML(false)
+	if err := enc.Encode(v); err != nil {
+		return nil, err
+	}
+	return bytes.TrimSuffix(buf.Bytes(), []byte("\n")), nil
+}
+
 // NewResponse builds a JSON-RPC 2.0 success response.
 func NewResponse(id json.RawMessage, result any) (*Message, error) {
-	raw, err := json.Marshal(result)
+	raw, err := MarshalNoEscape(result)
 	if err != nil {
 		return nil, err
 	}
@@ -145,7 +161,7 @@ func (r *Reader) ReadMessage() (*Message, error) {
 		if errors.Is(err, ErrFrameTooLarge) {
 			return nil, err
 		}
-		trimmed := bytes.TrimSpace(line)
+		trimmed := bytes.TrimSpace(bytes.TrimPrefix(line, []byte{0xEF, 0xBB, 0xBF}))
 		if len(trimmed) > 0 {
 			var msg Message
 			if uErr := json.Unmarshal(trimmed, &msg); uErr != nil {
@@ -175,10 +191,13 @@ func NewWriter(w io.Writer) *Writer {
 
 // WriteMessage marshals and writes a single JSON-RPC frame terminated by '\n'.
 func (w *Writer) WriteMessage(msg *Message) error {
+	out := msg
 	if msg.JSONRPC == "" {
-		msg.JSONRPC = Version
+		cp := *msg
+		cp.JSONRPC = Version
+		out = &cp
 	}
-	data, err := json.Marshal(msg)
+	data, err := MarshalNoEscape(out)
 	if err != nil {
 		return err
 	}

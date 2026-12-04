@@ -2,6 +2,7 @@ package jsonrpc
 
 import (
 	"bytes"
+	"encoding/json"
 	"errors"
 	"io"
 	"strings"
@@ -56,5 +57,33 @@ func TestReaderLargePayloadAndErrors(t *testing.T) {
 	_, err = r3.ReadMessage()
 	if !errors.Is(err, io.EOF) {
 		t.Fatalf("expected EOF, got %v", err)
+	}
+}
+
+func TestWriterPreservesAngleBracketsAndAmpersands(t *testing.T) {
+	var buf bytes.Buffer
+	w := NewWriter(&buf)
+	resp, err := NewResponse(json.RawMessage("1"), map[string]string{"html": "<a>1 & 2</a>"})
+	if err != nil {
+		t.Fatalf("NewResponse: %v", err)
+	}
+	if err := w.WriteMessage(resp); err != nil {
+		t.Fatalf("WriteMessage: %v", err)
+	}
+	out := buf.String()
+	if strings.Contains(out, `\u003c`) || strings.Contains(out, `\u0026`) || !strings.Contains(out, "<a>1 & 2</a>") {
+		t.Fatalf("expected unescaped HTML characters, got: %s", out)
+	}
+}
+
+func TestReaderStripsUTF8BOMAndIsRequest(t *testing.T) {
+	bom := "\xEF\xBB\xBF" + `{"jsonrpc":"2.0","id":9,"method":"ping"}` + "\n"
+	r := NewReader(strings.NewReader(bom))
+	msg, err := r.ReadMessage()
+	if err != nil {
+		t.Fatalf("ReadMessage with BOM failed: %v", err)
+	}
+	if !msg.IsRequest() || msg.IsNotification() || msg.Method != "ping" {
+		t.Fatalf("unexpected parsed message: %+v", msg)
 	}
 }

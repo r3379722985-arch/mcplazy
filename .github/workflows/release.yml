@@ -25,6 +25,8 @@ jobs:
           go-version: "1.22"
 
       - name: Vet & Test
+        env:
+          CGO_ENABLED: "1"
         run: |
           go vet ./...
           go test -v -race -count=1 ./...

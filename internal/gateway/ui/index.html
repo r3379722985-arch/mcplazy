@@ -1,0 +1,3601 @@
+<!DOCTYPE html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>mcplazy</title>
+<link rel="icon" href="data:image/svg+xml,%3Csvg xmlns='http://www.w3.org/2000/svg' viewBox='0 0 32 32'%3E%3Crect width='32' height='32' rx='7' fill='%2318181b'/%3E%3Cpath d='M9 11l5 5-5 5M17 21h6' stroke='%23fafafa' stroke-width='2.4' stroke-linecap='round' stroke-linejoin='round' fill='none'/%3E%3C/svg%3E">
+<style>
+  :root {
+    --bg: #f8f8f9;
+    --sidebar: #f2f2f4;
+    --panel: #ffffff;
+    --panel-subtle: #fafafa;
+    --hover: #f4f4f6;
+    --active: #e7e7ec;
+    --border: #e5e5e9;
+    --border-strong: #d4d4dc;
+    --text: #111114;
+    --text-2: #52525b;
+    --text-3: #71717a;
+    --ink: #111114;
+    --ink-fg: #fafafa;
+    --code-bg: #f5f5f7;
+    --ok: #15803d;
+    --ok-bg: rgba(21, 128, 61, 0.08);
+    --warn: #b45309;
+    --warn-bg: rgba(180, 83, 9, 0.09);
+    --err: #b91c1c;
+    --err-bg: rgba(185, 28, 28, 0.08);
+    --bar-track: #ececf0;
+    --bar-fill: #3f3f46;
+    --shadow-float: 0 12px 32px rgba(0, 0, 0, 0.14), 0 1px 3px rgba(0, 0, 0, 0.06);
+    --mono: "JetBrains Mono", "SF Mono", "Cascadia Code", ui-monospace, SFMono-Regular, Menlo, Consolas, monospace;
+    --sans: -apple-system, BlinkMacSystemFont, "Segoe UI", "PingFang SC", "Hiragino Sans GB", "Microsoft YaHei", sans-serif;
+  }
+
+  [data-theme="dark"] {
+    --bg: #09090b;
+    --sidebar: #0d0d10;
+    --panel: #111115;
+    --panel-subtle: #141419;
+    --hover: #18181d;
+    --active: #222229;
+    --border: #22222a;
+    --border-strong: #32323d;
+    --text: #f4f4f5;
+    --text-2: #a1a1aa;
+    --text-3: #71717a;
+    --ink: #f4f4f5;
+    --ink-fg: #09090b;
+    --code-bg: #0b0b0e;
+    --ok: #22c55e;
+    --ok-bg: rgba(34, 197, 94, 0.12);
+    --warn: #f59e0b;
+    --warn-bg: rgba(245, 158, 11, 0.12);
+    --err: #f87171;
+    --err-bg: rgba(248, 113, 113, 0.12);
+    --bar-track: #202027;
+    --bar-fill: #a1a1aa;
+    --shadow-float: 0 18px 44px rgba(0, 0, 0, 0.58), 0 1px 2px rgba(0, 0, 0, 0.4);
+  }
+
+  * {
+    box-sizing: border-box;
+    scrollbar-width: thin;
+    scrollbar-color: var(--border-strong) transparent;
+  }
+  *::-webkit-scrollbar { width: 6px; height: 6px; }
+  *::-webkit-scrollbar-track { background: transparent; }
+  *::-webkit-scrollbar-thumb { background: var(--border-strong); border-radius: 99px; }
+  *::-webkit-scrollbar-thumb:hover { background: var(--text-3); }
+
+  html, body {
+    margin: 0;
+    padding: 0;
+    height: 100%;
+    background: var(--bg);
+    color: var(--text);
+    font-family: var(--sans);
+    font-size: 13px;
+    line-height: 1.5;
+    -webkit-font-smoothing: antialiased;
+    text-rendering: optimizeLegibility;
+  }
+
+  .shell {
+    display: grid;
+    grid-template-columns: 224px minmax(0, 1fr);
+    min-height: 100vh;
+  }
+
+  /* Sidebar */
+  .sidebar {
+    background: var(--sidebar);
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    position: sticky;
+    top: 0;
+    height: 100vh;
+    user-select: none;
+  }
+  .brand {
+    height: 48px;
+    padding: 0 14px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+  }
+  .brand-left { display: flex; align-items: center; gap: 8px; min-width: 0; }
+  .brand-icon {
+    width: 22px;
+    height: 22px;
+    border-radius: 5px;
+    background: var(--ink);
+    color: var(--ink-fg);
+    display: grid;
+    place-items: center;
+    flex-shrink: 0;
+  }
+  .brand-name { font-family: var(--mono); font-size: 13px; font-weight: 650; letter-spacing: -0.02em; }
+  .brand-ver { font-family: var(--mono); font-size: 10.5px; color: var(--text-3); }
+  .dot { width: 7px; height: 7px; border-radius: 50%; background: var(--ok); flex-shrink: 0; }
+  .dot.stopped { background: var(--text-3); opacity: 0.45; }
+  .dot.warn { background: var(--warn); }
+  .dot.err { background: var(--err); }
+
+  .nav { padding: 10px 8px; display: flex; flex-direction: column; gap: 2px; flex: 1; }
+  .nav-group-label {
+    font-size: 10.5px;
+    font-weight: 600;
+    color: var(--text-3);
+    letter-spacing: 0.04em;
+    text-transform: uppercase;
+    padding: 6px 10px 4px;
+  }
+  .nav-item {
+    position: relative;
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    padding: 7px 10px;
+    border-radius: 6px;
+    border: none;
+    background: transparent;
+    color: var(--text-2);
+    font-family: inherit;
+    font-size: 12.5px;
+    font-weight: 500;
+    cursor: pointer;
+    text-align: left;
+    width: 100%;
+    transition: background 0.12s ease, color 0.12s ease;
+  }
+  .nav-item:hover { background: var(--hover); color: var(--text); }
+  .nav-item.active { background: var(--active); color: var(--text); font-weight: 600; }
+  .nav-item.active::before {
+    content: "";
+    position: absolute;
+    left: 0;
+    top: 7px;
+    bottom: 7px;
+    width: 2.5px;
+    border-radius: 0 2px 2px 0;
+    background: var(--ink);
+  }
+  .nav-left { display: flex; align-items: center; gap: 8px; }
+  .nav-count { font-family: var(--mono); font-size: 11px; color: var(--text-3); font-variant-numeric: tabular-nums; }
+  .icon {
+    width: 14px;
+    height: 14px;
+    stroke: currentColor;
+    fill: none;
+    stroke-width: 1.75;
+    stroke-linecap: round;
+    stroke-linejoin: round;
+    flex-shrink: 0;
+  }
+
+  .sidebar-foot {
+    padding: 12px 14px;
+    border-top: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 7px;
+    font-size: 11.5px;
+    color: var(--text-3);
+  }
+  .foot-row { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  kbd {
+    font-family: var(--mono);
+    font-size: 10px;
+    line-height: 1;
+    padding: 2px 5px;
+    border-radius: 4px;
+    border: 1px solid var(--border-strong);
+    background: var(--panel);
+    color: var(--text-2);
+  }
+  .mono { font-family: var(--mono); font-variant-numeric: tabular-nums; }
+  .num { font-family: var(--mono); font-variant-numeric: tabular-nums; text-align: right; }
+
+  /* Main */
+  .main { display: flex; flex-direction: column; min-width: 0; }
+  .toolbar {
+    height: 48px;
+    padding: 0 20px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    position: sticky;
+    top: 0;
+    z-index: 10;
+  }
+  .toolbar-left { display: flex; align-items: center; gap: 10px; min-width: 0; }
+  .view-title { font-size: 13.5px; font-weight: 620; letter-spacing: -0.01em; white-space: nowrap; }
+  .sep-v { width: 1px; height: 14px; background: var(--border); flex-shrink: 0; }
+  .toolbar-meta {
+    font-family: var(--mono);
+    font-size: 11.5px;
+    color: var(--text-3);
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+  .toolbar-actions { display: flex; align-items: center; gap: 6px; flex-shrink: 0; }
+
+  button.btn {
+    font-family: inherit;
+    font-size: 12px;
+    font-weight: 500;
+    height: 28px;
+    padding: 0 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border-strong);
+    background: var(--panel);
+    color: var(--text);
+    cursor: pointer;
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    white-space: nowrap;
+    transition: background 0.12s ease, border-color 0.12s ease, opacity 0.12s ease;
+  }
+  button.btn:hover:not(:disabled) { background: var(--hover); }
+  button.btn:active:not(:disabled) { transform: translateY(0.5px); }
+  button.btn:disabled { opacity: 0.4; cursor: not-allowed; }
+  button.btn.primary { background: var(--ink); color: var(--ink-fg); border-color: var(--ink); }
+  button.btn.primary:hover:not(:disabled) { opacity: 0.88; background: var(--ink); }
+  button.btn.danger { color: var(--err); }
+  button.btn.danger:hover:not(:disabled) { background: var(--err-bg); border-color: color-mix(in srgb, var(--err) 45%, transparent); }
+  button.btn.xs { height: 24px; padding: 0 8px; font-size: 11.5px; border-radius: 5px; }
+
+  .content {
+    padding: 18px 20px 28px;
+    flex: 1;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+    min-width: 0;
+  }
+  .view { display: none; flex-direction: column; gap: 14px; min-width: 0; }
+  .view.active { display: flex; }
+
+  /* Metrics strip */
+  .metrics-strip {
+    display: grid;
+    grid-template-columns: repeat(4, minmax(0, 1fr));
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+  }
+  .metric-cell {
+    padding: 13px 16px;
+    border-right: 1px solid var(--border);
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+  }
+  .metric-cell:last-child { border-right: none; }
+  .metric-k { font-size: 11.5px; color: var(--text-3); display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .metric-v { font-family: var(--mono); font-size: 20px; font-weight: 620; letter-spacing: -0.025em; font-variant-numeric: tabular-nums; line-height: 1.25; }
+  .metric-s { font-size: 11.5px; color: var(--text-3); font-variant-numeric: tabular-nums; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  /* Panels & Tables */
+  .panel {
+    background: var(--panel);
+    border: 1px solid var(--border);
+    border-radius: 8px;
+    overflow: hidden;
+    min-width: 0;
+  }
+  .panel-bar {
+    min-height: 40px;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    flex-wrap: wrap;
+  }
+  .panel-title { font-size: 12.5px; font-weight: 600; display: flex; align-items: center; gap: 8px; }
+
+  .table-wrap { overflow-x: auto; }
+  table { width: 100%; border-collapse: collapse; font-size: 12.5px; }
+  th {
+    text-align: left;
+    font-size: 11px;
+    font-weight: 600;
+    color: var(--text-3);
+    letter-spacing: 0.02em;
+    padding: 8px 14px;
+    border-bottom: 1px solid var(--border);
+    background: var(--panel-subtle);
+    white-space: nowrap;
+  }
+  th.num { text-align: right; }
+  td { padding: 10px 14px; border-bottom: 1px solid var(--border); vertical-align: middle; }
+  tr:last-child td { border-bottom: none; }
+  tbody tr { transition: background 0.1s ease; }
+  tbody tr:hover { background: var(--hover); }
+  tbody tr.clickable { cursor: pointer; }
+
+  .status-inline { display: inline-flex; align-items: center; gap: 6px; font-family: var(--mono); font-size: 12px; white-space: nowrap; }
+  .tag {
+    display: inline-flex;
+    align-items: center;
+    gap: 4px;
+    font-family: var(--mono);
+    font-size: 11px;
+    line-height: 1.35;
+    padding: 1px 6px;
+    border-radius: 4px;
+    border: 1px solid var(--border);
+    color: var(--text-2);
+    background: var(--bg);
+    white-space: nowrap;
+  }
+  .tag.ok { color: var(--ok); background: var(--ok-bg); border-color: transparent; }
+  .tag.warn { color: var(--warn); background: var(--warn-bg); border-color: transparent; }
+  .tag.err { color: var(--err); background: var(--err-bg); border-color: transparent; }
+
+  .srv-main { font-family: var(--mono); font-weight: 600; font-size: 12.5px; display: flex; align-items: center; gap: 6px; }
+  .srv-link { background: none; border: none; padding: 0; color: inherit; font: inherit; cursor: pointer; text-align: left; }
+  .srv-link:hover { text-decoration: underline; text-underline-offset: 2px; }
+  .srv-sub { font-size: 11.5px; color: var(--text-3); margin-top: 2px; max-width: 280px; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .mem-cell { display: flex; flex-direction: column; align-items: flex-end; gap: 4px; }
+  .mem-bar { width: 56px; height: 3px; border-radius: 99px; background: var(--bar-track); overflow: hidden; }
+  .mem-fill { height: 100%; background: var(--bar-fill); border-radius: 99px; }
+  .row-ops { display: flex; gap: 5px; justify-content: flex-end; }
+
+  /* Inputs & Form controls */
+  input[type="text"], input[type="password"], input[type="number"], select, textarea {
+    font-family: inherit;
+    font-size: 12.5px;
+    color: var(--text);
+    background: var(--panel);
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    outline: none;
+    transition: border-color 0.12s ease;
+  }
+  input[type="text"], input[type="password"], input[type="number"], select { height: 30px; padding: 0 9px; }
+  textarea {
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.55;
+    padding: 9px 11px;
+    resize: vertical;
+    width: 100%;
+    min-height: 140px;
+    background: var(--code-bg);
+  }
+  input:focus, select:focus, textarea:focus { border-color: var(--text); }
+
+  /* Sleek native toggle switch */
+  .switch {
+    position: relative;
+    display: inline-flex;
+    align-items: center;
+    gap: 8px;
+    cursor: pointer;
+    user-select: none;
+    font-size: 12.5px;
+  }
+  .switch input {
+    appearance: none;
+    -webkit-appearance: none;
+    width: 32px;
+    height: 18px;
+    border-radius: 999px;
+    background: var(--border-strong);
+    position: relative;
+    cursor: pointer;
+    outline: none;
+    transition: background 0.15s ease;
+    flex-shrink: 0;
+  }
+  .switch input::after {
+    content: "";
+    position: absolute;
+    top: 2px;
+    left: 2px;
+    width: 14px;
+    height: 14px;
+    border-radius: 50%;
+    background: var(--panel);
+    transition: transform 0.15s ease;
+  }
+  .switch input:checked { background: var(--ink); }
+  .switch input:checked::after { transform: translateX(14px); background: var(--ink-fg); }
+
+  /* Playground Split-Pane */
+  .playground-grid { display: grid; grid-template-columns: 316px minmax(0, 1fr); gap: 14px; align-items: start; }
+  .tool-list { max-height: calc(100vh - 188px); overflow-y: auto; }
+  .tool-row {
+    padding: 9px 12px;
+    border-bottom: 1px solid var(--border);
+    cursor: pointer;
+    display: flex;
+    flex-direction: column;
+    gap: 2px;
+    transition: background 0.1s ease;
+  }
+  .tool-row:last-child { border-bottom: none; }
+  .tool-row:hover { background: var(--hover); }
+  .tool-row.selected { background: var(--active); }
+  .tool-row-top { display: flex; align-items: center; justify-content: space-between; gap: 6px; }
+  .tool-row-name { font-family: var(--mono); font-size: 12px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .tool-row-desc { font-size: 11.5px; color: var(--text-3); overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+
+  .pg-body { padding: 14px 16px; display: flex; flex-direction: column; gap: 14px; }
+  .pg-section { display: flex; flex-direction: column; gap: 6px; }
+  .pg-label {
+    font-size: 11.5px;
+    font-weight: 600;
+    color: var(--text-2);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+  .schema-form { display: flex; flex-direction: column; gap: 12px; }
+  .form-field { display: flex; flex-direction: column; gap: 4px; }
+  .form-field-head { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+  .form-field-label { font-family: var(--mono); font-size: 12px; font-weight: 600; display: inline-flex; align-items: center; gap: 4px; }
+  .req-star { color: var(--err); }
+  .form-field-desc { font-size: 11.5px; color: var(--text-3); }
+  .form-field input[type="text"], .form-field input[type="number"], .form-field select { width: 100%; }
+  .form-field textarea { min-height: 76px; }
+
+  pre.code {
+    margin: 0;
+    padding: 11px 12px;
+    background: var(--code-bg);
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.55;
+    overflow: auto;
+    max-height: 360px;
+    white-space: pre-wrap;
+    word-break: break-word;
+  }
+  pre.code.is-err { border-color: color-mix(in srgb, var(--err) 45%, var(--border)); color: var(--err); }
+  details summary { cursor: pointer; font-size: 12px; font-weight: 600; color: var(--text-2); user-select: none; }
+
+  /* Segmented Control */
+  .seg {
+    display: inline-flex;
+    border: 1px solid var(--border-strong);
+    border-radius: 6px;
+    overflow: hidden;
+    background: var(--panel);
+  }
+  .seg button {
+    border: none;
+    border-right: 1px solid var(--border-strong);
+    background: transparent;
+    color: var(--text-2);
+    font-family: inherit;
+    font-size: 11.5px;
+    font-weight: 500;
+    height: 26px;
+    padding: 0 10px;
+    cursor: pointer;
+    transition: background 0.1s ease, color 0.1s ease;
+  }
+  .seg button:last-child { border-right: none; }
+  .seg button:hover { color: var(--text); }
+  .seg button.active { background: var(--active); color: var(--text); font-weight: 600; }
+
+  /* Log Viewer */
+  .log-stream {
+    background: var(--code-bg);
+    font-family: var(--mono);
+    font-size: 12px;
+    line-height: 1.6;
+    max-height: calc(100vh - 220px);
+    overflow: auto;
+  }
+  .log-row {
+    padding: 5px 14px;
+    border-bottom: 1px solid var(--border);
+    display: grid;
+    grid-template-columns: 70px 104px minmax(0, 1fr);
+    gap: 10px;
+    align-items: baseline;
+  }
+  .log-row:last-child { border-bottom: none; }
+  .log-row.lvl-error { background: var(--err-bg); }
+  .log-row.lvl-warn { background: var(--warn-bg); }
+  .log-ts { color: var(--text-3); font-size: 11px; white-space: nowrap; }
+  .log-srv { color: var(--text-2); font-size: 11px; font-weight: 600; overflow: hidden; text-overflow: ellipsis; white-space: nowrap; }
+  .log-txt { color: var(--text); word-break: break-word; white-space: pre-wrap; }
+  .log-row.lvl-error .log-txt { color: var(--err); }
+  .log-row.lvl-warn .log-txt { color: var(--warn); }
+
+  .args-chip {
+    display: block;
+    font-family: var(--mono);
+    font-size: 11px;
+    color: var(--text-3);
+    margin-top: 2px;
+    max-width: 280px;
+    overflow: hidden;
+    text-overflow: ellipsis;
+    white-space: nowrap;
+  }
+
+  /* Slide-Over Drawers & Modals */
+  .drawer-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 40;
+    background: rgba(0, 0, 0, 0.36);
+    display: none;
+    justify-content: flex-end;
+  }
+  .drawer-backdrop.open { display: flex; }
+  .drawer {
+    width: min(540px, 100vw);
+    height: 100vh;
+    background: var(--panel);
+    border-left: 1px solid var(--border-strong);
+    box-shadow: var(--shadow-float);
+    display: flex;
+    flex-direction: column;
+  }
+  .drawer-head {
+    min-height: 50px;
+    padding: 10px 16px;
+    border-bottom: 1px solid var(--border);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    background: var(--panel-subtle);
+  }
+  .drawer-body {
+    flex: 1;
+    overflow-y: auto;
+    padding: 16px;
+    display: flex;
+    flex-direction: column;
+    gap: 14px;
+  }
+  .drawer-foot {
+    padding: 12px 16px;
+    border-top: 1px solid var(--border);
+    background: var(--panel-subtle);
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 8px;
+    flex-wrap: wrap;
+  }
+
+  .grid-2 { display: grid; grid-template-columns: repeat(2, minmax(0, 1fr)); gap: 10px; }
+  .kv-editor { display: flex; flex-direction: column; gap: 6px; }
+  .kv-row { display: grid; grid-template-columns: 1fr 1.25fr auto; gap: 6px; align-items: center; }
+  .chip-list { display: flex; flex-wrap: wrap; gap: 6px; }
+  .chip {
+    display: inline-flex;
+    align-items: center;
+    gap: 5px;
+    font-family: var(--mono);
+    font-size: 11px;
+    padding: 2px 7px;
+    border-radius: 4px;
+    border: 1px solid var(--border-strong);
+    background: var(--bg);
+  }
+  .chip button {
+    border: none;
+    background: none;
+    color: var(--text-3);
+    cursor: pointer;
+    padding: 0;
+    font-size: 13px;
+    line-height: 1;
+  }
+  .chip button:hover { color: var(--err); }
+
+  .policy-tool-row {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 10px;
+    padding: 8px 10px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--panel-subtle);
+  }
+  .kv-meta {
+    display: grid;
+    grid-template-columns: 100px minmax(0, 1fr);
+    gap: 6px 12px;
+    font-size: 12px;
+    padding: 10px 12px;
+    border: 1px solid var(--border);
+    border-radius: 6px;
+    background: var(--panel-subtle);
+  }
+  .kv-meta-k { color: var(--text-3); }
+
+  .empty { padding: 38px 20px; text-align: center; color: var(--text-3); font-size: 12.5px; }
+
+  .toast {
+    position: fixed;
+    bottom: 18px;
+    right: 18px;
+    z-index: 70;
+    padding: 8px 13px;
+    border-radius: 6px;
+    background: var(--ink);
+    color: var(--ink-fg);
+    font-size: 12px;
+    font-weight: 500;
+    box-shadow: var(--shadow-float);
+    opacity: 0;
+    transform: translateY(6px);
+    pointer-events: none;
+    transition: opacity 0.14s ease, transform 0.14s ease;
+  }
+  .toast.show { opacity: 1; transform: translateY(0); }
+
+  .modal-backdrop {
+    position: fixed;
+    inset: 0;
+    z-index: 60;
+    background: rgba(0, 0, 0, 0.45);
+    display: none;
+    place-items: center;
+    padding: 16px;
+  }
+  .modal-backdrop.open { display: grid; }
+  .modal {
+    width: 100%;
+    max-width: 480px;
+    background: var(--panel);
+    border: 1px solid var(--border-strong);
+    border-radius: 8px;
+    padding: 18px;
+    box-shadow: var(--shadow-float);
+    display: flex;
+    flex-direction: column;
+    gap: 11px;
+  }
+  .modal.sm { max-width: 360px; }
+  .modal h3 { margin: 0; font-size: 14.5px; }
+  .modal p { margin: 0; font-size: 12px; color: var(--text-2); }
+
+  @media (max-width: 920px) {
+    .shell { grid-template-columns: 1fr; }
+    .sidebar { position: static; height: auto; border-right: none; border-bottom: 1px solid var(--border); }
+    .nav { flex-direction: row; overflow-x: auto; padding: 6px 8px; }
+    .nav-group-label, .sidebar-foot { display: none; }
+    .nav-item { width: auto; white-space: nowrap; }
+    .nav-item.active::before { display: none; }
+    .metrics-strip { grid-template-columns: repeat(2, minmax(0, 1fr)); }
+    .metric-cell { border-bottom: 1px solid var(--border); }
+    .playground-grid, .grid-2 { grid-template-columns: 1fr; }
+    .tool-list { max-height: 260px; }
+    .log-row { grid-template-columns: 62px 80px minmax(0, 1fr); }
+  }
+</style>
+</head>
+<body>
+<div class="shell">
+  <aside class="sidebar">
+    <div class="brand">
+      <div class="brand-left">
+        <div class="brand-icon" aria-hidden="true">
+          <svg class="icon" viewBox="0 0 24 24" style="width:13px;height:13px"><path d="M7 8l4 4-4 4"/><path d="M13 16h4"/></svg>
+        </div>
+        <span class="brand-name">mcplazy</span>
+        <span class="brand-ver" id="versionText">v0.7.9</span>
+      </div>
+      <span class="dot" id="statusDot" title="在线"></span>
+    </div>
+
+    <nav class="nav" id="sidebarNav">
+      <div class="nav-group-label">工作台</div>
+      <button class="nav-item active" data-view="servers">
+        <span class="nav-left">
+          <svg class="icon" viewBox="0 0 24 24"><rect x="3" y="4" width="18" height="6" rx="1"/><rect x="3" y="14" width="18" height="6" rx="1"/><path d="M7 7h.01M7 17h.01"/></svg>
+          <span>服务进程</span>
+        </span>
+        <span class="nav-count" id="navServersCount">0</span>
+      </button>
+      <button class="nav-item" data-view="playground">
+        <span class="nav-left">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M14.7 6.3a1 1 0 0 0 0 1.4l1.6 1.6a1 1 0 0 0 1.4 0l3.77-3.77a6 6 0 0 1-7.94 7.94l-6.91 6.91a2.12 2.12 0 0 1-3-3l6.91-6.91a6 6 0 0 1 7.94-7.94l-3.76 3.76z"/></svg>
+          <span>工具调试</span>
+        </span>
+        <span class="nav-count" id="navToolsCount">0</span>
+      </button>
+      <button class="nav-item" data-view="activity">
+        <span class="nav-left">
+          <svg class="icon" viewBox="0 0 24 24"><polyline points="22 12 18 12 15 21 9 3 6 12 2 12"/></svg>
+          <span>流水与日志</span>
+        </span>
+        <span class="nav-count" id="navEventsCount">0</span>
+      </button>
+      <button class="nav-item" data-view="connect">
+        <span class="nav-left">
+          <svg class="icon" viewBox="0 0 24 24"><path d="M10 13a5 5 0 0 0 7.54.54l3-3a5 5 0 0 0-7.07-7.07l-1.72 1.71"/><path d="M14 11a5 5 0 0 0-7.54-.54l-3 3a5 5 0 0 0 7.07 7.07l1.71-1.71"/></svg>
+          <span>接入配置</span>
+        </span>
+      </button>
+    </nav>
+
+    <div class="sidebar-foot">
+      <div class="foot-row"><span>网关状态</span><span class="mono" id="statusLabel">连接中</span></div>
+      <div class="foot-row"><span>已运行</span><span class="mono" id="uptimeText">--</span></div>
+      <div class="foot-row"><span>快捷键</span><span><kbd>1</kbd>-<kbd>4</kbd> <kbd>/</kbd> <kbd>r</kbd></span></div>
+    </div>
+  </aside>
+
+  <div class="main">
+    <header class="toolbar">
+      <div class="toolbar-left">
+        <span class="view-title" id="viewTitle">服务进程</span>
+        <span class="sep-v"></span>
+        <span class="toolbar-meta" id="configPathText">-</span>
+      </div>
+      <div class="toolbar-actions">
+        <button class="btn" id="btnAutoRefresh">实时: SSE</button>
+        <button class="btn" id="btnTheme">深色</button>
+        <button class="btn" id="btnSyncAll">同步全部</button>
+        <button class="btn" id="btnReload">热重载</button>
+        <button class="btn danger" id="btnStopAll">全部停止</button>
+        <button class="btn" id="btnLogout" style="display:none">退出鉴权</button>
+      </div>
+    </header>
+
+    <main class="content">
+      <!-- View 1: Servers -->
+      <section class="view active" id="view-servers">
+        <div class="metrics-strip">
+          <div class="metric-cell">
+            <div class="metric-k"><span>活跃服务</span><span class="mono" id="mMem">0.0 MB</span></div>
+            <div class="metric-v" id="mRunning">0 / 0</div>
+            <div class="metric-s" id="mTransportSub">stdio 0 · http 0</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-k"><span>节省 Token</span><span class="mono" id="mSavePct">0.0%</span></div>
+            <div class="metric-v" id="mSaved">0</div>
+            <div class="metric-s" id="mTokensSub">全量 0 · 元工具 0 · 已加载 0</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-k"><span>护栏拦截</span><span class="mono" id="mSpillBytes">0.0 KB 溢写</span></div>
+            <div class="metric-v" id="mGuard">0</div>
+            <div class="metric-s" id="mGuardSub">校验 0 · 死循环 0 · 脱敏 0 · 溢写 0</div>
+          </div>
+          <div class="metric-cell">
+            <div class="metric-k"><span>累计调用</span><span class="mono" id="mCold">冷启动 0</span></div>
+            <div class="metric-v" id="mCalls">0</div>
+            <div class="metric-s" id="mLifecycleSub">回收 0 · LRU 0 · 崩溃 0</div>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-bar">
+            <div style="display:flex;align-items:center;gap:10px">
+              <span class="panel-title">下游 MCP 服务池</span>
+              <span class="toolbar-meta" id="poolBudgetMeta"></span>
+            </div>
+            <div style="display:flex;align-items:center;gap:6px">
+              <button class="btn xs" id="btnOpenImport">导入 JSON</button>
+              <button class="btn xs primary" id="btnAddServer">+ 添加服务</button>
+            </div>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>服务</th>
+                  <th>协议</th>
+                  <th>状态 / 活跃</th>
+                  <th>熔断器</th>
+                  <th class="num">内存</th>
+                  <th class="num">调用 / 冷启</th>
+                  <th class="num">缓存工具</th>
+                  <th class="num">操作</th>
+                </tr>
+              </thead>
+              <tbody id="serversBody">
+                <tr><td colspan="8" class="empty">加载中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+
+        <div class="panel" id="disabledServersPanel" style="display:none">
+          <div class="panel-bar">
+            <span class="panel-title">已禁用服务 <span class="tag" id="disabledCountTag">0</span></span>
+            <span class="toolbar-meta">不会冷启动，也不暴露给客户端</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>服务</th>
+                  <th>协议</th>
+                  <th>入口 / 地址</th>
+                  <th class="num">操作</th>
+                </tr>
+              </thead>
+              <tbody id="disabledServersBody"></tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 2: Tools & Interactive Playground -->
+      <section class="view" id="view-playground">
+        <div class="playground-grid">
+          <div class="panel">
+            <div class="panel-bar" style="gap:6px">
+              <input type="text" id="toolSearchInput" placeholder="搜索工具 (/)" style="flex:1;min-width:110px">
+              <select id="toolServerFilter" style="max-width:115px">
+                <option value="">全部服务</option>
+              </select>
+            </div>
+            <div class="tool-list" id="toolsList">
+              <div class="empty">暂无缓存工具，点击右上角“同步全部”拉取</div>
+            </div>
+          </div>
+
+          <div class="panel">
+            <div class="panel-bar">
+              <div style="display:flex;align-items:center;gap:8px;min-width:0">
+                <span class="panel-title mono" id="pgToolTitle">未选择工具</span>
+                <span class="tag" id="pgServerTag" style="display:none"></span>
+              </div>
+              <div style="display:flex;align-items:center;gap:6px;flex-wrap:wrap">
+                <div class="seg" id="pgInputModeSeg">
+                  <button class="active" data-mode="form">表单</button>
+                  <button data-mode="json">JSON</button>
+                </div>
+                <button class="btn xs" id="btnFormatArgs" disabled>格式化</button>
+                <button class="btn xs" id="btnFillTemplate" disabled>重置</button>
+                <button class="btn xs primary" id="btnRunTool" disabled>运行 · Ctrl↵</button>
+              </div>
+            </div>
+            <div class="pg-body" id="pgBody">
+              <div class="empty">从左侧选择一个工具，可通过自动生成的表单或 JSON 编辑器直接实测（经过完整校验、熔断、脱敏与溢写链路）。</div>
+            </div>
+            <div class="pg-body" id="pgWorkspace" style="display:none">
+              <div style="font-size:12.5px;color:var(--text-2)" id="pgToolDesc"></div>
+
+              <div class="pg-section" id="pgFormSection">
+                <div class="pg-label">
+                  <span>参数表单</span>
+                  <span class="mono" style="font-size:11px;color:var(--text-3)" id="pgFormHint"></span>
+                </div>
+                <div class="schema-form" id="pgSchemaForm"></div>
+              </div>
+
+              <div class="pg-section" id="pgJsonSection" style="display:none">
+                <div class="pg-label">
+                  <span>Arguments (JSON Object)</span>
+                  <div style="display:flex;align-items:center;gap:8px">
+                    <span class="mono" style="font-size:11px;color:var(--text-3)" id="pgArgHint"></span>
+                    <span class="tag ok" id="pgJsonValidity">JSON 合法</span>
+                  </div>
+                </div>
+                <textarea id="pgArgsInput" spellcheck="false">{}</textarea>
+              </div>
+
+              <div class="pg-section" id="pgResultSection" style="display:none">
+                <div class="pg-label">
+                  <span id="pgResultMeta">响应结果</span>
+                  <div style="display:flex;align-items:center;gap:6px">
+                    <div class="seg" id="pgResultModeSeg">
+                      <button class="active" data-mode="pretty">预览</button>
+                      <button data-mode="raw">原始 JSON</button>
+                    </div>
+                    <button class="btn xs" id="btnCopySpillPath" style="display:none">复制溢写路径</button>
+                    <button class="btn xs" id="btnCopyResult">复制</button>
+                  </div>
+                </div>
+                <pre class="code" id="pgResultPre"></pre>
+              </div>
+
+              <details>
+                <summary>查看 inputSchema</summary>
+                <pre class="code" id="pgSchemaPre" style="margin-top:8px">{}</pre>
+              </details>
+            </div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 3: Activity & Live Stderr Logs -->
+      <section class="view" id="view-activity">
+        <div class="panel">
+          <div class="panel-bar">
+            <div style="display:flex;align-items:center;gap:8px;flex-wrap:wrap">
+              <div class="seg" id="activityTabSeg">
+                <button class="active" data-tab="events">调用流水</button>
+                <button data-tab="logs">运行日志 <span class="mono" id="logCountBadge" style="opacity:0.75">0</span></button>
+              </div>
+              <span class="sep-v"></span>
+              <div class="seg" id="eventFilterSeg">
+                <button class="active" data-filter="all">全部</button>
+                <button data-filter="ok">正常</button>
+                <button data-filter="blocked">护栏</button>
+                <button data-filter="error">报错</button>
+              </div>
+              <select id="logServerFilter" style="display:none;max-width:130px">
+                <option value="">全部来源</option>
+              </select>
+              <input type="text" id="activitySearchInput" placeholder="过滤关键字 (/)" style="width:200px">
+            </div>
+            <div style="display:flex;gap:6px">
+              <button class="btn xs" id="btnCopyLogs" style="display:none">复制日志</button>
+              <button class="btn xs" id="btnClearActivity">清空</button>
+            </div>
+          </div>
+
+          <div id="eventsPane" class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>时间</th>
+                  <th>状态</th>
+                  <th>目标 / 参数摘要（点击查看详情与重放）</th>
+                  <th>护栏</th>
+                  <th class="num">耗时</th>
+                  <th>详情</th>
+                </tr>
+              </thead>
+              <tbody id="eventsBody">
+                <tr><td colspan="6" class="empty">尚无调用记录</td></tr>
+              </tbody>
+            </table>
+          </div>
+
+          <div id="logsPane" class="log-stream" style="display:none">
+            <div class="empty">尚无下游运行日志（进程启动报错、警告与 stderr 输出会实时汇总至此）</div>
+          </div>
+        </div>
+      </section>
+
+      <!-- View 4: Multi-Client Connect & Sanitized Config -->
+      <section class="view" id="view-connect">
+        <div class="panel">
+          <div class="panel-bar">
+            <div style="display:flex;align-items:center;gap:10px;flex-wrap:wrap">
+              <span class="panel-title">客户端快速接入</span>
+              <div class="seg" id="clientTemplateSeg">
+                <button class="active" data-client="cursor">Cursor</button>
+                <button data-client="claude_desktop">Claude Desktop</button>
+                <button data-client="claude_code">Claude Code</button>
+                <button data-client="vscode">VS Code</button>
+                <button data-client="http">HTTP / cURL</button>
+              </div>
+            </div>
+            <button class="btn xs primary" id="btnCopyConnectSnippet">复制配置</button>
+          </div>
+          <div style="padding:14px 16px;display:flex;flex-direction:column;gap:8px">
+            <div style="display:flex;align-items:center;justify-content:space-between;gap:8px;flex-wrap:wrap">
+              <span style="font-size:12px;color:var(--text-2)" id="connectClientHint">-</span>
+              <span class="tag" id="connectFilePathTag">-</span>
+            </div>
+            <pre class="code" id="connectSnippetPre"></pre>
+          </div>
+        </div>
+
+        <div class="panel">
+          <div class="panel-bar">
+            <span class="panel-title">已加载服务配置（脱敏只读）</span>
+            <span class="toolbar-meta">环境变量与请求头仅显示键名，绝不回传明文密钥</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>服务</th>
+                  <th>入口 / 地址</th>
+                  <th>空闲超时 / 并发</th>
+                  <th>安全护栏与策略</th>
+                  <th>注入键名</th>
+                </tr>
+              </thead>
+              <tbody id="configBody">
+                <tr><td colspan="5" class="empty">加载中...</td></tr>
+              </tbody>
+            </table>
+          </div>
+        </div>
+      </section>
+    </main>
+  </div>
+</div>
+
+<!-- Server Config & Policy Slide-Over Drawer -->
+<div class="drawer-backdrop" id="serverDrawer">
+  <div class="drawer">
+    <div class="drawer-head">
+      <div style="display:flex;align-items:center;gap:8px;min-width:0">
+        <span class="panel-title mono" id="srvDrawerTitle">添加 MCP 服务</span>
+        <div class="seg" id="srvDrawerTabSeg" style="display:none">
+          <button class="active" data-dtab="edit">配置</button>
+          <button data-dtab="policy">工具策略</button>
+        </div>
+      </div>
+      <button class="btn xs" id="btnCloseSrvDrawer">关闭</button>
+    </div>
+
+    <div class="drawer-body" id="srvDrawerEditPane">
+      <div class="grid-2">
+        <div class="form-field">
+          <span class="form-field-label">服务名 <span class="req-star">*</span></span>
+          <input type="text" id="fSrvName" placeholder="例如 filesystem / github">
+        </div>
+        <div class="form-field">
+          <span class="form-field-label">传输协议</span>
+          <div class="seg" id="fTransportSeg" style="width:100%">
+            <button type="button" class="active" data-tr="stdio" style="flex:1">本地 stdio</button>
+            <button type="button" data-tr="http" style="flex:1">远程 HTTP</button>
+          </div>
+        </div>
+      </div>
+
+      <div class="form-field">
+        <span class="form-field-label">描述</span>
+        <input type="text" id="fSrvDesc" placeholder="简短描述该服务提供的工具能力">
+      </div>
+
+      <div id="fStdioFields" style="display:flex;flex-direction:column;gap:12px">
+        <div class="grid-2">
+          <div class="form-field">
+            <span class="form-field-label">启动命令 (command) <span class="req-star">*</span></span>
+            <input type="text" id="fSrvCmd" class="mono" placeholder="npx / uvx / node / ./server">
+          </div>
+          <div class="form-field">
+            <span class="form-field-label">工作目录 (dir)</span>
+            <input type="text" id="fSrvDir" class="mono" placeholder="可选，相对路径基于配置目录">
+          </div>
+        </div>
+        <div class="form-field">
+          <span class="form-field-label">启动参数 (args，每行一个)</span>
+          <textarea id="fSrvArgs" style="min-height:76px" placeholder="-y&#10;@modelcontextprotocol/server-filesystem&#10;."></textarea>
+        </div>
+        <div class="form-field">
+          <div class="form-field-head">
+            <span class="form-field-label">环境变量 (env)</span>
+            <button type="button" class="btn xs" id="btnAddEnvRow">+ 添加变量</button>
+          </div>
+          <div class="form-field-desc">支持 <code>${VAR}</code> 插值；已有密钥留空保持原值不变，点击 × 删除。</div>
+          <div class="kv-editor" id="fEnvList"></div>
+        </div>
+      </div>
+
+      <div id="fHttpFields" style="display:none;flex-direction:column;gap:12px">
+        <div class="form-field">
+          <span class="form-field-label">远程端点 (url) <span class="req-star">*</span></span>
+          <input type="text" id="fSrvUrl" class="mono" placeholder="https://example.com/mcp">
+        </div>
+        <div class="form-field">
+          <div class="form-field-head">
+            <span class="form-field-label">请求头 (headers)</span>
+            <button type="button" class="btn xs" id="btnAddHeaderRow">+ 添加请求头</button>
+          </div>
+          <div class="form-field-desc">例如 Authorization: Bearer ${TOKEN}；已有请求头留空保持原值不变。</div>
+          <div class="kv-editor" id="fHeaderList"></div>
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="form-field">
+          <span class="form-field-label">标签 (逗号分隔)</span>
+          <input type="text" id="fSrvTags" placeholder="git, docs, local">
+        </div>
+        <div class="grid-2">
+          <div class="form-field">
+            <span class="form-field-label">空闲超时</span>
+            <input type="text" id="fSrvIdle" class="mono" placeholder="默认 5m">
+          </div>
+          <div class="form-field">
+            <span class="form-field-label">最大并发</span>
+            <input type="number" id="fSrvConc" min="0" placeholder="0 = 不限">
+          </div>
+        </div>
+      </div>
+
+      <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:10px 12px;border:1px solid var(--border);border-radius:6px;background:var(--panel-subtle)">
+        <label class="switch"><input type="checkbox" id="fKeepWarm"><span>常驻保活 (keepWarm)</span></label>
+        <label class="switch"><input type="checkbox" id="fInheritEnv" checked><span>继承宿主环境 (inheritEnv)</span></label>
+        <label class="switch"><input type="checkbox" id="fValidateArgs" checked><span>参数 Schema 校验</span></label>
+        <label class="switch"><input type="checkbox" id="fRedactSecrets" checked><span>输出凭据脱敏</span></label>
+        <label class="switch"><input type="checkbox" id="fDisabled"><span>暂不启用 (disabled)</span></label>
+      </div>
+    </div>
+
+    <div class="drawer-body" id="srvDrawerPolicyPane" style="display:none">
+      <div class="form-field">
+        <span class="form-field-label">允许列表 (allowTools，留空表示全部放行)</span>
+        <div style="display:flex;gap:6px">
+          <input type="text" id="fAllowInput" class="mono" placeholder="例如 read_* 或 list_*" style="flex:1">
+          <button type="button" class="btn xs" id="btnAddAllowRule">添加</button>
+        </div>
+        <div class="chip-list" id="fAllowChips" style="margin-top:4px"></div>
+      </div>
+
+      <div class="form-field">
+        <span class="form-field-label">禁用列表 (denyTools，优先级最高)</span>
+        <div style="display:flex;gap:6px">
+          <input type="text" id="fDenyInput" class="mono" placeholder="例如 delete_* 或 drop_table" style="flex:1">
+          <button type="button" class="btn xs" id="btnAddDenyRule">添加</button>
+        </div>
+        <div class="chip-list" id="fDenyChips" style="margin-top:4px"></div>
+      </div>
+
+      <div class="form-field">
+        <div class="form-field-head">
+          <span class="form-field-label">当前已缓存工具快捷开关</span>
+          <span class="form-field-desc">关闭后立即加入 denyTools</span>
+        </div>
+        <div id="fPolicyToolsList" style="display:flex;flex-direction:column;gap:6px"></div>
+      </div>
+    </div>
+
+    <div class="drawer-foot">
+      <div style="display:flex;gap:6px">
+        <button class="btn danger" id="btnDeleteServer" style="display:none">删除服务</button>
+        <button class="btn" id="btnToggleServer" style="display:none">禁用</button>
+      </div>
+      <div style="display:flex;gap:6px">
+        <button class="btn" id="btnCancelSrvDrawer">取消</button>
+        <button class="btn primary" id="btnSaveSrvDrawer">保存并热重载</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Event Detail & Replay Slide-Over Drawer -->
+<div class="drawer-backdrop" id="eventDrawer">
+  <div class="drawer">
+    <div class="drawer-head">
+      <span class="panel-title mono" id="evDrawerTitle">调用详情</span>
+      <button class="btn xs" id="btnCloseEvDrawer">关闭</button>
+    </div>
+    <div class="drawer-body">
+      <div class="kv-meta" id="evDrawerMeta"></div>
+      <div class="pg-section" id="evDrawerArgsSec" style="display:none">
+        <div class="pg-label">
+          <span>请求参数（脱敏）</span>
+          <button class="btn xs" id="btnCopyEvArgs">复制参数</button>
+        </div>
+        <pre class="code" id="evDrawerArgsPre"></pre>
+      </div>
+      <div class="pg-section" id="evDrawerOutSec" style="display:none">
+        <div class="pg-label">
+          <span id="evDrawerOutLabel">输出摘要</span>
+          <button class="btn xs" id="btnCopyEvSpill" style="display:none">复制溢写路径</button>
+        </div>
+        <pre class="code" id="evDrawerOutPre"></pre>
+      </div>
+    </div>
+    <div class="drawer-foot">
+      <span class="toolbar-meta" id="evDrawerFootHint"></span>
+      <div style="display:flex;gap:6px">
+        <button class="btn" id="btnEvDrawerCloseFoot">关闭</button>
+        <button class="btn primary" id="btnReplayEvent" style="display:none">在调试台重放</button>
+      </div>
+    </div>
+  </div>
+</div>
+
+<!-- Import Config Modal -->
+<div class="modal-backdrop" id="importModal">
+  <div class="modal">
+    <h3>导入已有 MCP 配置</h3>
+    <p>粘贴来自 Claude Desktop、Cursor、Claude Code（<code>mcpServers</code>）或 VS Code（<code>servers</code>）的 JSON 片段，自动合并并热重载。</p>
+    <textarea id="importJsonInput" style="min-height:170px" placeholder='{"mcpServers": {"filesystem": {"command": "npx", "args": ["-y", "@modelcontextprotocol/server-filesystem", "."]}}}'></textarea>
+    <label class="switch"><input type="checkbox" id="importOverwrite"><span>覆盖已有同名服务</span></label>
+    <div style="display:flex;justify-content:flex-end;gap:6px">
+      <button class="btn" id="btnCancelImport">取消</button>
+      <button class="btn primary" id="btnSubmitImport">导入并热重载</button>
+    </div>
+  </div>
+</div>
+
+<!-- Auth Modal -->
+<div class="modal-backdrop" id="authModal">
+  <div class="modal sm">
+    <h3>需要访问令牌</h3>
+    <p>当前 mcplazy 实例已启用 Bearer Token 鉴权，请输入 <code>-auth-token</code>。</p>
+    <input type="password" id="authInput" placeholder="输入 Bearer Token" autocomplete="off">
+    <div id="authError" style="display:none;font-size:12px;color:var(--err)"></div>
+    <div style="display:flex;justify-content:flex-end;gap:6px">
+      <button class="btn primary" id="btnAuthSubmit">确认</button>
+    </div>
+  </div>
+</div>
+
+<div class="toast" id="toast"></div>
+
+<script>
+(() => {
+  const $ = (id) => document.getElementById(id);
+  const TOKEN_KEY = "mcplazy_console_token";
+  const THEME_KEY = "mcplazy_console_theme";
+  const VIEW_TITLES = {
+    servers: "服务进程",
+    playground: "工具调试",
+    activity: "流水与日志",
+    connect: "接入配置",
+  };
+
+  let currentView = "servers";
+  let activityTab = "events";
+  let liveEnabled = true;
+  let streamConnected = false;
+  let sseController = null;
+  let sseReconnectTimer = null;
+  let sseBackoffMs = 1000;
+  let fallbackPollTimer = null;
+  let refreshInFlight = false;
+  let toolsDebounce = null;
+  let logsDebounce = null;
+
+  let lastToolsKey = "";
+  let lastTotalTools = -1;
+  let lastLogSeq = -1;
+  let toolsReqSeq = 0;
+  let logsReqSeq = 0;
+  let eventSearchText = "";
+  let logSearchText = "";
+  let lastServersSig = "";
+  let lastDisabledSig = "";
+  let lastEventsSig = "";
+  let lastLogsSig = "";
+  let lastConfigSig = "";
+  let lastState = null;
+  let lastLogs = [];
+
+  let selectedTool = null;
+  let pgInputMode = "form"; // form | json
+  let lastInvokeOutcome = null;
+  let pgResultMode = "pretty";
+  let runSeq = 0;
+  let eventFilter = "all";
+  let activeConnectClient = "cursor";
+  let activeEventDetail = null;
+  let pendingReplay = null; // { server, tool, argsJSON }
+
+  // Server Drawer state
+  let drawerMode = "add"; // add | edit
+  let drawerTab = "edit"; // edit | policy
+  let drawerOrigName = "";
+  let drawerTransport = "stdio";
+  let drawerDeleteArmed = false;
+  let drawerEditDirty = false;
+  let drawerExistingEnvKeys = [];
+  let drawerDeletedEnvKeys = new Set();
+  let drawerExistingHeaderKeys = [];
+  let drawerDeletedHeaderKeys = new Set();
+  let drawerAllowTools = [];
+  let drawerDenyTools = [];
+  let drawerCachedTools = [];
+  let drawerReqSeq = 0;
+  let policyReqSeq = 0;
+
+  const busyServers = new Set();
+
+  function safeGet(store, k) { try { return store.getItem(k) || ""; } catch (_) { return ""; } }
+  function safeSet(store, k, v) { try { store.setItem(k, v); } catch (_) {} }
+  function safeDel(store, k) { try { store.removeItem(k); } catch (_) {} }
+
+  function applyTheme(t) {
+    document.documentElement.setAttribute("data-theme", t);
+    $("btnTheme").textContent = t === "dark" ? "浅色" : "深色";
+  }
+  const initTheme = safeGet(localStorage, THEME_KEY) || (window.matchMedia && window.matchMedia("(prefers-color-scheme: dark)").matches ? "dark" : "light");
+  applyTheme(initTheme);
+  $("btnTheme").addEventListener("click", () => {
+    const next = document.documentElement.getAttribute("data-theme") === "dark" ? "light" : "dark";
+    safeSet(localStorage, THEME_KEY, next);
+    applyTheme(next);
+  });
+
+  function showToast(msg) {
+    const el = $("toast");
+    el.textContent = msg;
+    el.classList.add("show");
+    clearTimeout(el._t);
+    el._t = setTimeout(() => el.classList.remove("show"), 2600);
+  }
+
+  async function copyText(text, label) {
+    try {
+      if (navigator.clipboard && navigator.clipboard.writeText) {
+        await navigator.clipboard.writeText(text);
+        showToast(label || "已复制");
+        return;
+      }
+    } catch (_) {}
+    const ta = document.createElement("textarea");
+    ta.value = text;
+    ta.style.position = "fixed";
+    ta.style.opacity = "0";
+    document.body.appendChild(ta);
+    ta.select();
+    try {
+      document.execCommand("copy");
+      showToast(label || "已复制");
+    } catch (_) {
+      showToast("复制失败，请手动选中复制");
+    }
+    document.body.removeChild(ta);
+  }
+
+  function getToken() { return safeGet(sessionStorage, TOKEN_KEY); }
+  function updateAuthButton() { $("btnLogout").style.display = getToken() ? "inline-flex" : "none"; }
+  updateAuthButton();
+
+  function isAuthOpen() { return $("authModal").classList.contains("open"); }
+  function isOverlayOpen() {
+    return isAuthOpen() ||
+      $("serverDrawer").classList.contains("open") ||
+      $("eventDrawer").classList.contains("open") ||
+      $("importModal").classList.contains("open");
+  }
+
+  function openAuthModal(errMsg) {
+    stopStream();
+    const errEl = $("authError");
+    if (errMsg) {
+      errEl.textContent = errMsg;
+      errEl.style.display = "block";
+    } else {
+      errEl.style.display = "none";
+    }
+    if (!isAuthOpen()) {
+      $("authModal").classList.add("open");
+      setTimeout(() => $("authInput").focus(), 30);
+    }
+  }
+
+  async function apiFetch(path, opts = {}) {
+    const headers = Object.assign({ "X-Requested-With": "mcplazy-ui" }, opts.headers || {});
+    const tok = getToken();
+    if (tok) headers["Authorization"] = "Bearer " + tok;
+    const res = await fetch(path, Object.assign({}, opts, { headers }));
+    if (res.status === 401) {
+      const err = new Error("需要鉴权令牌 (401)");
+      err.status = 401;
+      openAuthModal(opts._verifyAuth ? "令牌无效，请检查后重试" : "");
+      throw err;
+    }
+    const text = await res.text();
+    let data = null;
+    try { data = text ? JSON.parse(text) : null; } catch (_) {}
+    if (!res.ok) {
+      const err = new Error((data && data.error) || text || ("HTTP " + res.status));
+      err.status = res.status;
+      throw err;
+    }
+    return data;
+  }
+
+  function updateLiveButton() {
+    if (!liveEnabled) {
+      $("btnAutoRefresh").textContent = "实时: 关";
+    } else {
+      $("btnAutoRefresh").textContent = streamConnected ? "实时: SSE" : "轮询: 2s";
+    }
+  }
+
+  function stopStream() {
+    clearTimeout(sseReconnectTimer);
+    sseReconnectTimer = null;
+    if (sseController) {
+      try { sseController.abort(); } catch (_) {}
+      sseController = null;
+    }
+    streamConnected = false;
+    updateLiveButton();
+  }
+
+  async function startStream() {
+    if (!liveEnabled || document.visibilityState === "hidden" || isAuthOpen()) return;
+    if (sseController) return;
+
+    const ctrl = new AbortController();
+    sseController = ctrl;
+    const headers = { "Accept": "text/event-stream", "X-Requested-With": "mcplazy-ui" };
+    const tok = getToken();
+    if (tok) headers["Authorization"] = "Bearer " + tok;
+
+    try {
+      const res = await fetch("/api/stream", { headers, signal: ctrl.signal });
+      if (ctrl.signal.aborted || sseController !== ctrl) {
+        try { if (res.body) await res.body.cancel(); } catch (_) {}
+        return;
+      }
+      if (res.status === 401) {
+        stopStream();
+        setOnline(false, "未鉴权");
+        openAuthModal("");
+        return;
+      }
+      if (!res.ok || !res.body) {
+        throw new Error("HTTP " + res.status);
+      }
+      streamConnected = true;
+      sseBackoffMs = 1000;
+      updateLiveButton();
+
+      const reader = res.body.getReader();
+      const decoder = new TextDecoder("utf-8");
+      let buf = "";
+
+      while (true) {
+        const { value, done } = await reader.read();
+        if (done) break;
+        buf += decoder.decode(value, { stream: true });
+        buf = buf.replace(/\r\n/g, "\n");
+        let sep;
+        while ((sep = buf.indexOf("\n\n")) !== -1) {
+          const block = buf.slice(0, sep);
+          buf = buf.slice(sep + 2);
+          const dataLines = [];
+          for (const line of block.split("\n")) {
+            if (line.startsWith("data:")) {
+              dataLines.push(line.slice(5).trimStart());
+            }
+          }
+          if (dataLines.length > 0) {
+            try {
+              const st = JSON.parse(dataLines.join("\n"));
+              renderState(st);
+            } catch (_) {}
+          }
+        }
+      }
+    } catch (e) {
+      if (ctrl.signal.aborted) return;
+      setOnline(false, "重连中");
+    } finally {
+      if (sseController === ctrl) {
+        sseController = null;
+        streamConnected = false;
+        updateLiveButton();
+        if (liveEnabled && document.visibilityState === "visible" && !isAuthOpen()) {
+          const delay = sseBackoffMs;
+          sseBackoffMs = Math.min(10000, sseBackoffMs * 2);
+          sseReconnectTimer = setTimeout(() => startStream(), delay);
+        }
+      }
+    }
+  }
+
+  function switchView(name) {
+    if (!VIEW_TITLES[name]) return;
+    currentView = name;
+    $("viewTitle").textContent = VIEW_TITLES[name];
+    for (const btn of $("sidebarNav").querySelectorAll(".nav-item")) {
+      btn.classList.toggle("active", btn.dataset.view === name);
+    }
+    for (const sec of document.querySelectorAll(".view")) {
+      sec.classList.toggle("active", sec.id === "view-" + name);
+    }
+    if (name === "playground") loadTools(false);
+    if (name === "activity" && activityTab === "logs") loadLogs(true);
+    if (name === "connect" && lastState) renderConnect(lastState);
+  }
+
+  function switchActivityTab(tab, skipLoad = false) {
+    if (activityTab !== tab) {
+      if (activityTab === "logs") logSearchText = $("activitySearchInput").value;
+      else eventSearchText = $("activitySearchInput").value;
+      activityTab = tab;
+      $("activitySearchInput").value = tab === "logs" ? logSearchText : eventSearchText;
+    }
+    for (const b of $("activityTabSeg").querySelectorAll("button")) {
+      b.classList.toggle("active", b.dataset.tab === tab);
+    }
+    const isLogs = tab === "logs";
+    $("eventsPane").style.display = isLogs ? "none" : "block";
+    $("logsPane").style.display = isLogs ? "block" : "none";
+    $("eventFilterSeg").style.display = isLogs ? "none" : "inline-flex";
+    $("logServerFilter").style.display = isLogs ? "inline-block" : "none";
+    $("btnCopyLogs").style.display = isLogs ? "inline-flex" : "none";
+    if (!skipLoad) {
+      if (isLogs) loadLogs(true);
+      else if (lastState) renderEvents(lastState.events || [], true);
+    }
+  }
+
+  $("sidebarNav").addEventListener("click", (e) => {
+    const btn = e.target.closest(".nav-item");
+    if (btn && btn.dataset.view) switchView(btn.dataset.view);
+  });
+  $("activityTabSeg").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-tab]");
+    if (btn) switchActivityTab(btn.dataset.tab);
+  });
+
+  function fmtUptime(sec) {
+    sec = Math.max(0, Math.floor(sec || 0));
+    const h = Math.floor(sec / 3600);
+    const m = Math.floor((sec % 3600) / 60);
+    const s = sec % 60;
+    if (h > 0) return `${h}h ${m}m`;
+    if (m > 0) return `${m}m ${s}s`;
+    return `${s}s`;
+  }
+  function fmtAgo(iso) {
+    if (!iso) return "从未调用";
+    const diff = Math.max(0, Math.floor((Date.now() - new Date(iso).getTime()) / 1000));
+    if (diff < 5) return "刚刚";
+    if (diff < 60) return `${diff}s 前`;
+    if (diff < 3600) return `${Math.floor(diff / 60)}m 前`;
+    return `${Math.floor(diff / 3600)}h 前`;
+  }
+  function fmtCountdown(iso) {
+    if (!iso) return "";
+    const rem = Math.ceil((new Date(iso).getTime() - Date.now()) / 1000);
+    return rem > 0 ? `${rem}s` : "";
+  }
+  function fmtTime(iso) {
+    if (!iso) return "--:--:--";
+    return new Date(iso).toLocaleTimeString([], { hour12: false });
+  }
+  function fmtBytes(n) {
+    if (n < 1024) return `${n} B`;
+    if (n < 1024 * 1024) return `${(n / 1024).toFixed(1)} KB`;
+    return `${(n / (1024 * 1024)).toFixed(2)} MB`;
+  }
+  function makeTag(text, cls) {
+    const el = document.createElement("span");
+    el.className = "tag" + (cls ? " " + cls : "");
+    el.textContent = text;
+    return el;
+  }
+  function makeStatus(text, dotCls) {
+    const wrap = document.createElement("span");
+    wrap.className = "status-inline";
+    const d = document.createElement("span");
+    d.className = "dot" + (dotCls ? " " + dotCls : "");
+    wrap.append(d, document.createTextNode(text));
+    return wrap;
+  }
+  function setOnline(ok, label) {
+    $("statusDot").className = "dot" + (ok ? "" : " err");
+    $("statusDot").title = label;
+    $("statusLabel").textContent = label;
+  }
+
+  function renderState(st) {
+    lastState = st;
+    setOnline(true, streamConnected ? "实时在线" : "在线");
+    $("versionText").textContent = "v" + (st.version || "0.7.9");
+    $("uptimeText").textContent = fmtUptime(st.uptime_sec);
+    $("configPathText").textContent = st.config_path || "in-memory";
+    const writable = Boolean(st.config_writable);
+    $("btnReload").disabled = !writable || $("btnReload").dataset.busy === "1";
+    $("btnAddServer").disabled = !writable || $("btnAddServer").dataset.busy === "1";
+    $("btnOpenImport").disabled = !writable || $("btnOpenImport").dataset.busy === "1";
+    if (!writable) {
+      $("btnAddServer").title = "无磁盘配置文件路径，只读模式";
+      $("btnOpenImport").title = "无磁盘配置文件路径，只读模式";
+    } else {
+      $("btnAddServer").title = "新增下游 MCP 服务并热重载";
+      $("btnOpenImport").title = "从 Claude/Cursor/VS Code JSON 导入";
+    }
+
+    const servers = st.servers || [];
+    const disabled = st.disabled_servers || [];
+    let running = 0, localN = 0, remoteN = 0, totalMem = 0, totalTools = 0;
+    let totalCalls = 0, coldStarts = 0, idleReaps = 0, lruEvictions = 0, crashes = 0;
+    for (const s of servers) {
+      if (s.state === "running") running++;
+      if (s.transport === "http") remoteN++; else localN++;
+      totalMem += (s.memory_mb || 0);
+      totalTools += (s.cached_tools || 0);
+      totalCalls += (s.total_calls || 0);
+      coldStarts += (s.cold_starts || 0);
+      idleReaps += (s.idle_reaps || 0);
+      lruEvictions += (s.lru_evictions || 0);
+      crashes += (s.crashes || 0);
+    }
+
+    if (lastTotalTools !== -1 && lastTotalTools !== totalTools) {
+      lastToolsKey = "";
+      if (currentView === "playground") loadTools(true);
+    }
+    lastTotalTools = totalTools;
+
+    const logCount = st.log_count || 0;
+    const logSeq = st.log_seq || 0;
+    $("logCountBadge").textContent = String(logCount);
+    if (lastLogSeq !== logSeq) {
+      lastLogSeq = logSeq;
+      if (currentView === "activity" && activityTab === "logs") loadLogs(false);
+    }
+
+    $("navServersCount").textContent = `${running}/${servers.length}`;
+    $("navToolsCount").textContent = String(totalTools);
+    $("navEventsCount").textContent = String((st.events || []).length);
+
+    $("mRunning").textContent = `${running} / ${servers.length}`;
+    $("mMem").textContent = `${totalMem.toFixed(1)} MB`;
+    $("mTransportSub").textContent = `stdio ${localN} · http ${remoteN}` + (disabled.length ? ` · 禁用 ${disabled.length}` : "");
+
+    const tok = st.tokens || {};
+    $("mSaved").textContent = (tok.saved_tokens_est || 0).toLocaleString();
+    $("mSavePct").textContent = `${(tok.saved_percent || 0).toFixed(1)}%`;
+    $("mTokensSub").textContent = `全量 ${(tok.full_catalog_tokens_est || 0).toLocaleString()} · 元工具 ${tok.meta_tools_tokens_est || 0} · 已加载 ${tok.loaded_schema_tokens_est || 0}`;
+
+    const g = st.guard || {};
+    const gTotal = (g.validation_rejects || 0) + (g.loop_blocks || 0) + (g.secret_redactions || 0) + (g.output_spills || 0);
+    $("mGuard").textContent = gTotal.toLocaleString();
+    $("mSpillBytes").textContent = `${((g.bytes_spilled || 0) / 1024).toFixed(1)} KB 溢写`;
+    $("mGuardSub").textContent = `校验 ${g.validation_rejects || 0} · 死循环 ${g.loop_blocks || 0} · 脱敏 ${g.secret_redactions || 0} · 溢写 ${g.output_spills || 0}`;
+
+    $("mCalls").textContent = totalCalls.toLocaleString();
+    $("mCold").textContent = `冷启动 ${coldStarts}`;
+    $("mLifecycleSub").textContent = `回收 ${idleReaps} · LRU ${lruEvictions} · 崩溃 ${crashes}`;
+
+    const budgetParts = [];
+    if (st.max_running_servers > 0) budgetParts.push(`LRU 上限 ${st.max_running_servers}`);
+    if (st.loop_threshold > 0) budgetParts.push(`死循环阈值 ${st.loop_threshold}`);
+    $("poolBudgetMeta").textContent = budgetParts.join(" · ");
+
+    renderServers(servers, totalMem, false);
+    renderDisabledServers(disabled, writable);
+    syncServerDropdowns(servers);
+    renderEvents(st.events || [], false);
+    if (currentView === "connect") renderConnect(st);
+  }
+
+  function refreshLiveTimestamps() {
+    for (const el of $("serversBody").querySelectorAll("[data-ago-iso]")) {
+      el.textContent = fmtAgo(el.dataset.agoIso);
+    }
+    for (const el of $("serversBody").querySelectorAll("[data-open-until]")) {
+      const cd = fmtCountdown(el.dataset.openUntil);
+      if (cd) {
+        el.textContent = `open · ${cd}`;
+      } else {
+        el.textContent = "half_open";
+        el.className = "tag warn";
+      }
+    }
+  }
+
+  function renderServers(servers, totalMem, force) {
+    const busySig = Array.from(busyServers).sort().join(",");
+    const writable = lastState ? Boolean(lastState.config_writable) : false;
+    const sig = JSON.stringify(servers) + "|" + busySig + "|" + writable;
+    if (!force && sig === lastServersSig) {
+      refreshLiveTimestamps();
+      return;
+    }
+    lastServersSig = sig;
+
+    const tbody = $("serversBody");
+    tbody.textContent = "";
+    if (!servers.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 8;
+      td.className = "empty";
+      td.textContent = "未配置已启用的下游 MCP 服务，可点击右上角“+ 添加服务”或“导入 JSON”";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    for (const s of servers) {
+      const tr = document.createElement("tr");
+      const isBusy = busyServers.has(s.name);
+      const cb = s.circuit_state || "closed";
+
+      const tdName = document.createElement("td");
+      const top = document.createElement("div");
+      top.className = "srv-main";
+      if (writable) {
+        const nameBtn = document.createElement("button");
+        nameBtn.className = "srv-link";
+        nameBtn.textContent = s.name;
+        nameBtn.title = "点击编辑配置与工具策略";
+        nameBtn.addEventListener("click", () => openServerDrawer("edit", s.name, "edit"));
+        top.appendChild(nameBtn);
+      } else {
+        top.textContent = s.name;
+      }
+      if (s.keep_warm) top.appendChild(makeTag("keepWarm", ""));
+      tdName.appendChild(top);
+      if (s.description) {
+        const sub = document.createElement("div");
+        sub.className = "srv-sub";
+        sub.textContent = s.description;
+        sub.title = s.description;
+        tdName.appendChild(sub);
+      }
+      tr.appendChild(tdName);
+
+      const tdTr = document.createElement("td");
+      tdTr.appendChild(makeTag(s.transport || "stdio", ""));
+      tr.appendChild(tdTr);
+
+      const tdSt = document.createElement("td");
+      const dotCls = s.state === "running" ? "" : (s.state === "starting" || s.state === "stopping" ? "warn" : "stopped");
+      tdSt.appendChild(makeStatus(s.state, dotCls));
+      const agoDiv = document.createElement("div");
+      agoDiv.className = "srv-sub";
+      agoDiv.textContent = fmtAgo(s.last_active_at);
+      if (s.last_active_at) agoDiv.dataset.agoIso = s.last_active_at;
+      tdSt.appendChild(agoDiv);
+      tr.appendChild(tdSt);
+
+      const tdCb = document.createElement("td");
+      const cbCls = cb === "open" ? "err" : (cb === "half_open" ? "warn" : "ok");
+      let cbText = cb;
+      if (cb === "open") {
+        const cd = fmtCountdown(s.circuit_open_until);
+        if (cd) cbText = `open · ${cd}`;
+      } else if (s.circuit_trips) {
+        cbText = `${cb} (${s.circuit_trips})`;
+      }
+      const cbTag = makeTag(cbText, cbCls);
+      if (cb === "open" && s.circuit_open_until) cbTag.dataset.openUntil = s.circuit_open_until;
+      tdCb.appendChild(cbTag);
+      tr.appendChild(tdCb);
+
+      const tdMem = document.createElement("td");
+      tdMem.className = "num";
+      if (s.transport === "http") {
+        tdMem.textContent = "-";
+      } else {
+        const wrap = document.createElement("div");
+        wrap.className = "mem-cell";
+        const lbl = document.createElement("span");
+        lbl.textContent = s.memory_mb > 0 ? `${s.memory_mb.toFixed(1)} MB` : "0 MB";
+        wrap.appendChild(lbl);
+        if (s.memory_mb > 0 && totalMem > 0) {
+          const bar = document.createElement("div");
+          bar.className = "mem-bar";
+          const fill = document.createElement("div");
+          fill.className = "mem-fill";
+          fill.style.width = `${Math.max(4, Math.min(100, (s.memory_mb / totalMem) * 100))}%`;
+          bar.appendChild(fill);
+          wrap.appendChild(bar);
+        }
+        tdMem.appendChild(wrap);
+      }
+      tr.appendChild(tdMem);
+
+      const tdCalls = document.createElement("td");
+      tdCalls.className = "num";
+      tdCalls.textContent = `${s.total_calls || 0} / ${s.cold_starts || 0}`;
+      if (s.in_flight > 0) {
+        tdCalls.appendChild(document.createTextNode(" "));
+        tdCalls.appendChild(makeTag(`${s.in_flight} 并发`, ""));
+      }
+      tr.appendChild(tdCalls);
+
+      const tdTools = document.createElement("td");
+      tdTools.className = "num";
+      tdTools.textContent = String(s.cached_tools || 0);
+      tr.appendChild(tdTools);
+
+      const tdOps = document.createElement("td");
+      const ops = document.createElement("div");
+      ops.className = "row-ops";
+
+      if (writable) {
+        const btnManage = document.createElement("button");
+        btnManage.className = "btn xs";
+        btnManage.textContent = "管理";
+        btnManage.addEventListener("click", () => openServerDrawer("edit", s.name, "policy"));
+        ops.appendChild(btnManage);
+      }
+
+      const btnTest = document.createElement("button");
+      btnTest.className = "btn xs";
+      btnTest.textContent = "调试";
+      btnTest.addEventListener("click", () => {
+        $("toolServerFilter").value = s.name;
+        lastToolsKey = "";
+        switchView("playground");
+      });
+
+      const btnLogs = document.createElement("button");
+      btnLogs.className = "btn xs";
+      btnLogs.textContent = "日志";
+      btnLogs.addEventListener("click", () => {
+        $("logServerFilter").value = s.name;
+        logSearchText = "";
+        switchActivityTab("logs", true);
+        $("activitySearchInput").value = "";
+        switchView("activity");
+      });
+
+      const btnSync = document.createElement("button");
+      btnSync.className = "btn xs";
+      btnSync.textContent = isBusy ? "同步中..." : "同步";
+      btnSync.disabled = isBusy;
+      btnSync.addEventListener("click", () => doServerAction(s.name, "/api/servers/sync", { server: s.name }, `已同步 ${s.name}`));
+
+      const btnStop = document.createElement("button");
+      btnStop.className = "btn xs danger";
+      btnStop.textContent = cb !== "closed" ? "重置" : "停止";
+      btnStop.disabled = isBusy || (s.state === "stopped" && cb === "closed");
+      btnStop.addEventListener("click", () => doServerAction(s.name, "/api/servers/stop", { server: s.name }, `已停止 ${s.name}`));
+
+      ops.append(btnTest, btnLogs, btnSync, btnStop);
+      tdOps.appendChild(ops);
+      tr.appendChild(tdOps);
+      tbody.appendChild(tr);
+    }
+  }
+
+  function renderDisabledServers(disabled, writable) {
+    const panel = $("disabledServersPanel");
+    if (!disabled.length) {
+      panel.style.display = "none";
+      lastDisabledSig = "";
+      return;
+    }
+    const sig = JSON.stringify(disabled) + "|" + writable;
+    if (sig === lastDisabledSig) return;
+    lastDisabledSig = sig;
+
+    panel.style.display = "block";
+    $("disabledCountTag").textContent = String(disabled.length);
+    const tbody = $("disabledServersBody");
+    tbody.textContent = "";
+
+    for (const s of disabled) {
+      const tr = document.createElement("tr");
+      const tdName = document.createElement("td");
+      tdName.className = "mono";
+      tdName.style.fontWeight = "600";
+      tdName.textContent = s.name;
+      tr.appendChild(tdName);
+
+      const tdTr = document.createElement("td");
+      tdTr.appendChild(makeTag(s.transport || "stdio", ""));
+      tr.appendChild(tdTr);
+
+      const tdTgt = document.createElement("td");
+      tdTgt.className = "mono";
+      tdTgt.style.color = "var(--text-3)";
+      tdTgt.textContent = s.target || "-";
+      tr.appendChild(tdTgt);
+
+      const tdOps = document.createElement("td");
+      const ops = document.createElement("div");
+      ops.className = "row-ops";
+      if (writable) {
+        const btnEn = document.createElement("button");
+        btnEn.className = "btn xs";
+        btnEn.textContent = "启用";
+        btnEn.addEventListener("click", () => doGlobalAction("/api/config/server/toggle", { server: s.name, disabled: false }, `已启用 ${s.name}`, btnEn, "启用中..."));
+
+        const btnEd = document.createElement("button");
+        btnEd.className = "btn xs";
+        btnEd.textContent = "编辑";
+        btnEd.addEventListener("click", () => openServerDrawer("edit", s.name, "edit"));
+        ops.append(btnEn, btnEd);
+      }
+      tdOps.appendChild(ops);
+      tr.appendChild(tdOps);
+      tbody.appendChild(tr);
+    }
+  }
+
+  function syncServerDropdowns(servers) {
+    const names = servers.map((s) => s.name);
+    const key = names.join(",");
+    for (const [selId, allLabel] of [["toolServerFilter", "全部服务"], ["logServerFilter", "全部来源"]]) {
+      const sel = $(selId);
+      if (sel.dataset.key === key) continue;
+      const cur = sel.value;
+      sel.dataset.key = key;
+      sel.textContent = "";
+      const allOpt = document.createElement("option");
+      allOpt.value = "";
+      allOpt.textContent = allLabel;
+      sel.appendChild(allOpt);
+      for (const n of names) {
+        const opt = document.createElement("option");
+        opt.value = n;
+        opt.textContent = n;
+        sel.appendChild(opt);
+      }
+      if (names.includes(cur)) sel.value = cur;
+      else if (cur !== "") {
+        sel.value = "";
+        if (selId === "toolServerFilter") {
+          lastToolsKey = "";
+          if (currentView === "playground") loadTools(true);
+        } else if (currentView === "activity" && activityTab === "logs") {
+          loadLogs(true);
+        }
+      }
+    }
+  }
+
+  // ==================== Schema & Playground Form/JSON Engine ====================
+  function resolveRef(root, def, depth = 0) {
+    if (!def || typeof def !== "object" || depth > 8) return def;
+    if (typeof def.$ref === "string" && def.$ref.startsWith("#/")) {
+      const parts = def.$ref.slice(2).split("/").map((p) => p.replace(/~1/g, "/").replace(/~0/g, "~"));
+      let cur = root;
+      for (const p of parts) {
+        if (!cur || typeof cur !== "object") { cur = null; break; }
+        cur = cur[p];
+      }
+      if (cur && typeof cur === "object") return resolveRef(root, cur, depth + 1);
+    }
+    return def;
+  }
+
+  function unwrapSchemaDef(root, rawDef, depth = 0) {
+    const def = resolveRef(root, rawDef, depth);
+    if (!def || typeof def !== "object" || depth > 6) return {};
+    if (Array.isArray(def.anyOf) || Array.isArray(def.oneOf)) {
+      const branches = def.anyOf || def.oneOf;
+      const nonNull = branches.find((b) => {
+        const rb = resolveRef(root, b, depth + 1);
+        return rb && rb.type !== "null";
+      });
+      if (nonNull) {
+        const inner = unwrapSchemaDef(root, nonNull, depth + 1);
+        return Object.assign({}, inner, {
+          description: def.description || inner.description,
+          default: ("default" in def) ? def.default : inner.default,
+        });
+      }
+    }
+    return def;
+  }
+
+  function primaryTypeOf(def) {
+    if (!def || typeof def !== "object") return "string";
+    if (Array.isArray(def.type)) return def.type.find((x) => x !== "null") || def.type[0] || "string";
+    if (def.type) return def.type;
+    if (def.properties) return "object";
+    if (def.items) return "array";
+    return "string";
+  }
+
+  function sampleValueForSchema(root, rawDef, depth = 0) {
+    const def = unwrapSchemaDef(root, rawDef, depth);
+    if (!def || typeof def !== "object" || depth > 6) return "";
+    if ("default" in def) return def.default;
+    if ("const" in def) return def.const;
+    if (Array.isArray(def.enum) && def.enum.length > 0) return def.enum[0];
+    switch (primaryTypeOf(def)) {
+      case "integer":
+      case "number": return typeof def.minimum === "number" ? def.minimum : 0;
+      case "boolean": return false;
+      case "array": return [];
+      case "object": return {};
+      default: return "";
+    }
+  }
+
+  function buildArgTemplate(schema) {
+    if (!schema || typeof schema !== "object") return {};
+    const props = schema.properties;
+    if (!props || typeof props !== "object") return {};
+    const req = new Set(Array.isArray(schema.required) ? schema.required : []);
+    const keys = Object.keys(props);
+    const out = {};
+    for (const k of keys) {
+      if (!req.has(k) && keys.length > 5) continue;
+      out[k] = sampleValueForSchema(schema, props[k], 0);
+    }
+    return out;
+  }
+
+  function validateArgsEditor() {
+    const badge = $("pgJsonValidity");
+    const raw = $("pgArgsInput").value.trim() || "{}";
+    try {
+      const val = JSON.parse(raw);
+      if (val === null || typeof val !== "object" || Array.isArray(val)) {
+        badge.className = "tag err";
+        badge.textContent = "需为 JSON 对象";
+        badge.title = "顶层必须为 JSON Object ({ ... })";
+        return null;
+      }
+      badge.className = "tag ok";
+      badge.textContent = "JSON 合法";
+      badge.title = "";
+      return val;
+    } catch (e) {
+      badge.className = "tag err";
+      badge.textContent = "语法错误";
+      badge.title = e && e.message ? e.message : "无效 JSON";
+      return null;
+    }
+  }
+
+  function setPgInputMode(mode, syncFromJson = true) {
+    if (mode === "form" && syncFromJson && selectedTool && validateArgsEditor() === null) {
+      showToast("当前 JSON 存在语法错误，请先修正再切换表单模式");
+      return;
+    }
+    pgInputMode = mode;
+    for (const b of $("pgInputModeSeg").querySelectorAll("button")) {
+      b.classList.toggle("active", b.dataset.mode === mode);
+    }
+    const isForm = mode === "form";
+    $("pgFormSection").style.display = isForm ? "flex" : "none";
+    $("pgJsonSection").style.display = isForm ? "none" : "flex";
+    $("btnFormatArgs").style.display = isForm ? "none" : "inline-flex";
+    if (isForm && syncFromJson && selectedTool) {
+      renderSchemaForm(selectedTool.inputSchema);
+    }
+  }
+
+  function renderSchemaForm(schema) {
+    const container = $("pgSchemaForm");
+    container.textContent = "";
+    const props = schema && typeof schema === "object" && schema.properties && typeof schema.properties === "object"
+      ? schema.properties
+      : null;
+    const keys = props ? Object.keys(props) : [];
+    const reqSet = new Set(schema && Array.isArray(schema.required) ? schema.required : []);
+
+    let currentObj = validateArgsEditor();
+    if (!currentObj) currentObj = {};
+
+    if (!keys.length) {
+      $("pgFormHint").textContent = "该工具无结构化属性";
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.style.padding = "22px 12px";
+      empty.textContent = "此工具不需要参数（可直接点击运行，或切到 JSON 模式手写参数）。";
+      container.appendChild(empty);
+      return;
+    }
+
+    $("pgFormHint").textContent = reqSet.size ? `必填 ${reqSet.size} / 共 ${keys.length} 项` : `共 ${keys.length} 项可选`;
+
+    // Order required fields first for effortless testing
+    const orderedKeys = keys.slice().sort((a, b) => {
+      const ra = reqSet.has(a) ? 0 : 1;
+      const rb = reqSet.has(b) ? 0 : 1;
+      return ra - rb;
+    });
+
+    const syncKey = (k, val, remove) => {
+      let obj = validateArgsEditor();
+      if (!obj) obj = {};
+      if (remove) delete obj[k];
+      else obj[k] = val;
+      $("pgArgsInput").value = JSON.stringify(obj, null, 2);
+      validateArgsEditor();
+    };
+
+    for (const k of orderedKeys) {
+      const def = unwrapSchemaDef(schema, props[k], 0);
+      const t = primaryTypeOf(def);
+      const isReq = reqSet.has(k);
+      const hasVal = Object.prototype.hasOwnProperty.call(currentObj, k);
+      const curVal = hasVal ? currentObj[k] : undefined;
+
+      const field = document.createElement("div");
+      field.className = "form-field";
+
+      const head = document.createElement("div");
+      head.className = "form-field-head";
+      const lbl = document.createElement("label");
+      lbl.className = "form-field-label";
+      lbl.textContent = k;
+      if (isReq) {
+        const star = document.createElement("span");
+        star.className = "req-star";
+        star.textContent = "*";
+        lbl.appendChild(star);
+      }
+      head.append(lbl, makeTag(Array.isArray(def.enum) ? "enum" : t, ""));
+      field.appendChild(head);
+
+      if (def.description) {
+        const desc = document.createElement("div");
+        desc.className = "form-field-desc";
+        desc.textContent = def.description;
+        field.appendChild(desc);
+      }
+
+      if (Array.isArray(def.enum) && def.enum.length > 0) {
+        const sel = document.createElement("select");
+        if (!isReq || !hasVal) {
+          const blank = document.createElement("option");
+          blank.value = "__UNSET__";
+          blank.textContent = isReq ? "（请选择必填项）" : "（未设置）";
+          sel.appendChild(blank);
+        }
+        def.enum.forEach((optVal, idx) => {
+          const opt = document.createElement("option");
+          opt.value = String(idx);
+          opt.textContent = typeof optVal === "string" ? optVal : JSON.stringify(optVal);
+          if (hasVal && JSON.stringify(curVal) === JSON.stringify(optVal)) opt.selected = true;
+          sel.appendChild(opt);
+        });
+        sel.addEventListener("change", () => {
+          if (sel.value === "__UNSET__") syncKey(k, undefined, true);
+          else syncKey(k, def.enum[Number(sel.value)], false);
+        });
+        field.appendChild(sel);
+      } else if (t === "boolean") {
+        const wrap = document.createElement("label");
+        wrap.className = "switch";
+        const chk = document.createElement("input");
+        chk.type = "checkbox";
+        chk.checked = Boolean(curVal);
+        const span = document.createElement("span");
+        span.className = "mono";
+        span.style.color = "var(--text-2)";
+        span.textContent = chk.checked ? "true" : "false";
+        chk.addEventListener("change", () => {
+          span.textContent = chk.checked ? "true" : "false";
+          syncKey(k, chk.checked, false);
+        });
+        wrap.append(chk, span);
+        field.appendChild(wrap);
+      } else if (t === "integer" || t === "number") {
+        const inp = document.createElement("input");
+        inp.type = "number";
+        inp.className = "mono";
+        if (t === "number") inp.step = "any";
+        if (typeof def.minimum === "number") inp.min = String(def.minimum);
+        if (typeof def.maximum === "number") inp.max = String(def.maximum);
+        inp.placeholder = isReq ? "必填数值" : "留空不传";
+        if (hasVal && curVal !== null && curVal !== undefined) inp.value = String(curVal);
+        inp.addEventListener("input", () => {
+          const raw = inp.value.trim();
+          if (raw === "") {
+            inp.style.borderColor = "";
+            delete inp.dataset.invalidJson;
+            syncKey(k, undefined, true);
+            return;
+          }
+          const num = Number(raw);
+          if (!Number.isFinite(num) || (t === "integer" && !Number.isInteger(num))) {
+            inp.style.borderColor = "var(--err)";
+            inp.dataset.invalidJson = "1";
+            return;
+          }
+          inp.style.borderColor = "";
+          delete inp.dataset.invalidJson;
+          syncKey(k, num, false);
+        });
+        inp.addEventListener("keydown", (e) => {
+          if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); runSelectedTool(); }
+        });
+        field.appendChild(inp);
+      } else if (t === "array" || t === "object") {
+        const ta = document.createElement("textarea");
+        ta.spellcheck = false;
+        ta.placeholder = t === "array" ? "[ ... ]" : "{ ... }";
+        ta.value = hasVal ? JSON.stringify(curVal, null, 2) : "";
+        ta.addEventListener("input", () => {
+          const raw = ta.value.trim();
+          if (raw === "") {
+            ta.style.borderColor = "";
+            delete ta.dataset.invalidJson;
+            syncKey(k, undefined, true);
+            return;
+          }
+          try {
+            const parsed = JSON.parse(raw);
+            ta.style.borderColor = "";
+            delete ta.dataset.invalidJson;
+            syncKey(k, parsed, false);
+          } catch (_) {
+            ta.style.borderColor = "var(--err)";
+            ta.dataset.invalidJson = "1";
+          }
+        });
+        ta.addEventListener("keydown", (e) => {
+          if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); runSelectedTool(); }
+        });
+        field.appendChild(ta);
+      } else {
+        const multi = /content|body|code|script|query|sql|text|message|prompt|diff|patch/i.test(k);
+        const ctrl = document.createElement(multi ? "textarea" : "input");
+        if (!multi) ctrl.type = "text";
+        ctrl.placeholder = isReq ? "必填" : (def.default !== undefined ? `默认: ${def.default}` : "留空不传");
+        if (hasVal && curVal !== null && curVal !== undefined) ctrl.value = String(curVal);
+        ctrl.addEventListener("input", () => {
+          if (ctrl.value === "" && !isReq) syncKey(k, undefined, true);
+          else syncKey(k, ctrl.value, false);
+        });
+        ctrl.addEventListener("keydown", (e) => {
+          if ((e.ctrlKey || e.metaKey) && e.key === "Enter") { e.preventDefault(); runSelectedTool(); }
+        });
+        field.appendChild(ctrl);
+      }
+      container.appendChild(field);
+    }
+  }
+
+  function clearSelectedTool() {
+    runSeq++;
+    selectedTool = null;
+    lastInvokeOutcome = null;
+    $("pgBody").style.display = "flex";
+    $("pgWorkspace").style.display = "none";
+    $("pgToolTitle").textContent = "未选择工具";
+    $("pgServerTag").style.display = "none";
+    $("btnFormatArgs").disabled = true;
+    $("btnFillTemplate").disabled = true;
+    $("btnRunTool").disabled = true;
+    $("btnRunTool").textContent = "运行 · Ctrl↵";
+    $("pgResultSection").style.display = "none";
+  }
+
+  function selectTool(t, preserveArgs = false, overrideArgsJSON = null) {
+    const isSame = selectedTool && selectedTool.server === t.server && selectedTool.name === t.name;
+    if (!isSame || overrideArgsJSON !== null) {
+      runSeq++;
+      $("btnRunTool").textContent = "运行 · Ctrl↵";
+    }
+    selectedTool = t;
+    for (const row of $("toolsList").querySelectorAll(".tool-row")) {
+      row.classList.toggle("selected", row.dataset.key === `${t.server}\x00${t.name}`);
+    }
+    $("pgBody").style.display = "none";
+    $("pgWorkspace").style.display = "flex";
+    $("pgToolTitle").textContent = t.name;
+    $("pgServerTag").textContent = t.server;
+    $("pgServerTag").style.display = "inline-block";
+    $("pgToolDesc").textContent = t.description || "无描述";
+    $("btnFormatArgs").disabled = false;
+    $("btnFillTemplate").disabled = false;
+    if (!isSame || overrideArgsJSON !== null) $("btnRunTool").disabled = false;
+
+    const reqList = t.inputSchema && Array.isArray(t.inputSchema.required) ? t.inputSchema.required : [];
+    $("pgArgHint").textContent = reqList.length ? `必填: ${reqList.join(", ")}` : "无必填参数";
+
+    try {
+      $("pgSchemaPre").textContent = t.inputSchema ? JSON.stringify(t.inputSchema, null, 2) : "{}";
+    } catch (_) {
+      $("pgSchemaPre").textContent = "{}";
+    }
+    if (overrideArgsJSON !== null) {
+      let parsedReplay = null;
+      try {
+        parsedReplay = JSON.parse(overrideArgsJSON);
+        $("pgArgsInput").value = JSON.stringify(parsedReplay, null, 2);
+      } catch (_) {
+        $("pgArgsInput").value = overrideArgsJSON;
+      }
+      validateArgsEditor();
+      lastInvokeOutcome = null;
+      $("pgResultSection").style.display = "none";
+      const schemaProps = t.inputSchema && t.inputSchema.properties ? t.inputSchema.properties : {};
+      const hasExtraKeys = parsedReplay && typeof parsedReplay === "object" && !Array.isArray(parsedReplay) &&
+        Object.keys(parsedReplay).some((k) => !Object.prototype.hasOwnProperty.call(schemaProps, k));
+      if (hasExtraKeys && pgInputMode === "form") {
+        setPgInputMode("json", false);
+      } else if (pgInputMode === "form") {
+        renderSchemaForm(t.inputSchema);
+      }
+    } else if (!preserveArgs || !isSame) {
+      $("pgArgsInput").value = JSON.stringify(buildArgTemplate(t.inputSchema), null, 2);
+      validateArgsEditor();
+      lastInvokeOutcome = null;
+      $("pgResultSection").style.display = "none";
+      if (pgInputMode === "form") renderSchemaForm(t.inputSchema);
+    } else if (pgInputMode === "form") {
+      renderSchemaForm(t.inputSchema);
+    }
+  }
+
+  function renderToolsList(list, queryText) {
+    const box = $("toolsList");
+    box.textContent = "";
+    if (!list.length) {
+      if (pendingReplay) {
+        const rp = pendingReplay;
+        pendingReplay = null;
+        showToast(`缓存中未找到 ${rp.server}.${rp.tool}，请先同步该服务`);
+      }
+      const empty = document.createElement("div");
+      empty.className = "empty";
+      empty.textContent = queryText ? "无匹配工具" : "暂无缓存工具，点击右上角“同步全部”拉取";
+      box.appendChild(empty);
+      clearSelectedTool();
+      return;
+    }
+
+    let targetTool = null;
+    let replayArgs = null;
+    if (pendingReplay) {
+      const rp = pendingReplay;
+      pendingReplay = null;
+      const hit = list.find((item) => item.server === rp.server && item.name === rp.tool);
+      if (hit) {
+        targetTool = hit;
+        replayArgs = rp.argsJSON || "{}";
+        showToast(`已载入 ${rp.server}.${rp.tool} 参数，按 Ctrl+Enter 运行`);
+      } else {
+        showToast(`缓存中未找到 ${rp.server}.${rp.tool}，请先同步该服务`);
+      }
+    }
+
+    const prevMatch = !targetTool && selectedTool
+      ? list.find((item) => item.server === selectedTool.server && item.name === selectedTool.name)
+      : null;
+
+    for (const t of list) {
+      const row = document.createElement("div");
+      row.className = "tool-row";
+      row.dataset.key = `${t.server}\x00${t.name}`;
+      const top = document.createElement("div");
+      top.className = "tool-row-top";
+      const nm = document.createElement("span");
+      nm.className = "tool-row-name";
+      nm.textContent = t.name;
+      top.append(nm, makeTag(t.server, ""));
+      row.appendChild(top);
+      if (t.description) {
+        const d = document.createElement("div");
+        d.className = "tool-row-desc";
+        d.textContent = t.description;
+        row.appendChild(d);
+      }
+      row.addEventListener("click", () => selectTool(t, false));
+      box.appendChild(row);
+    }
+
+    if (targetTool) selectTool(targetTool, false, replayArgs);
+    else if (prevMatch) selectTool(prevMatch, true);
+    else selectTool(list[0], false);
+  }
+
+  async function loadTools(force = false) {
+    if (isAuthOpen()) return;
+    const q = $("toolSearchInput").value.trim();
+    const srv = $("toolServerFilter").value;
+    const key = `${srv}\x00${q}`;
+    if (!force && key === lastToolsKey) return;
+    const mySeq = ++toolsReqSeq;
+    try {
+      const params = new URLSearchParams({ q, server: srv, limit: "200" });
+      const data = await apiFetch("/api/tools?" + params.toString());
+      if (mySeq !== toolsReqSeq) return;
+      lastToolsKey = key;
+      renderToolsList((data && data.tools) || [], q);
+    } catch (e) {
+      if (mySeq === toolsReqSeq && e.status !== 401) showToast("拉取工具失败: " + e.message);
+    }
+  }
+
+  function renderInvokeOutcome(out) {
+    lastInvokeOutcome = out;
+    $("pgResultSection").style.display = "flex";
+    const res = out.result;
+    const isAppErr = Boolean(out.ok && res && res.isError);
+    const pre = $("pgResultPre");
+    pre.classList.toggle("is-err", !out.ok || isAppErr);
+
+    let bodyText = "";
+    if (!out.ok) {
+      bodyText = out.error || "调用失败";
+    } else if (pgResultMode === "pretty" && res && Array.isArray(res.content) && res.content.length === 1 && res.content[0].type === "text" && typeof res.content[0].text === "string" && !res.structuredContent) {
+      bodyText = res.content[0].text;
+    } else {
+      bodyText = JSON.stringify(res, null, 2);
+    }
+    pre.textContent = bodyText;
+
+    const meta = [];
+    meta.push(!out.ok ? (out.status || "ERROR") : (isAppErr ? "TOOL ERROR" : "OK"));
+    meta.push(out.duration_ms > 0 ? `${out.duration_ms}ms` : "<1ms");
+    meta.push(fmtBytes(new Blob([bodyText]).size));
+    if (out.redactions > 0) meta.push(`脱敏 ${out.redactions}`);
+    if (out.spilled) meta.push("已溢写");
+    $("pgResultMeta").textContent = "响应 · " + meta.join(" · ");
+    $("btnCopySpillPath").style.display = out.spill_path ? "inline-flex" : "none";
+  }
+
+  async function runSelectedTool() {
+    if (!selectedTool) return;
+    if (pgInputMode === "form") {
+      const badField = $("pgSchemaForm").querySelector('[data-invalid-json="1"]');
+      if (badField) {
+        badField.focus();
+        showToast("表单中存在语法错误的嵌套 JSON 字段，请先修正");
+        return;
+      }
+    }
+    const parsedArgs = validateArgsEditor();
+    if (parsedArgs === null) {
+      showToast("请先修正参数 JSON 格式");
+      return;
+    }
+    const target = selectedTool;
+    const mySeq = ++runSeq;
+    const btn = $("btnRunTool");
+    btn.disabled = true;
+    btn.textContent = "执行中...";
+    try {
+      const out = await apiFetch("/api/tools/invoke", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({
+          server: target.server,
+          tool: target.name,
+          arguments: parsedArgs,
+        }),
+      });
+      if (mySeq !== runSeq || !selectedTool || selectedTool.server !== target.server || selectedTool.name !== target.name) {
+        if (!streamConnected) refreshState();
+        return;
+      }
+      renderInvokeOutcome(out);
+      if (!streamConnected) refreshState();
+    } catch (e) {
+      if (e.status !== 401) showToast("调用失败: " + e.message);
+    } finally {
+      if (mySeq === runSeq) {
+        btn.disabled = !selectedTool;
+        btn.textContent = "运行 · Ctrl↵";
+      }
+    }
+  }
+
+  // ==================== Activity, Detail Drawer & Replay ====================
+  function openEventDrawer(ev) {
+    activeEventDetail = ev;
+    $("evDrawerTitle").textContent = ev.tool ? `${ev.server}.${ev.tool}` : `${ev.kind}${ev.server ? " " + ev.server : ""}`;
+
+    const meta = $("evDrawerMeta");
+    meta.textContent = "";
+    const pairs = [
+      ["事件 ID", `#${ev.id}`],
+      ["时间", ev.time ? new Date(ev.time).toLocaleString() : "-"],
+      ["类型 / 状态", `${ev.kind} · ${ev.status}`],
+      ["耗时", (ev.kind === "invoke" || ev.kind === "sync") ? (ev.duration_ms > 0 ? `${ev.duration_ms}ms` : "<1ms") : "-"],
+    ];
+    if (ev.redactions > 0) pairs.push(["凭据脱敏", `${ev.redactions} 处`]);
+    if (ev.spilled) pairs.push(["大包溢写", ev.spill_path || "已落盘"]);
+
+    for (const [k, v] of pairs) {
+      const dk = document.createElement("div");
+      dk.className = "kv-meta-k";
+      dk.textContent = k;
+      const dv = document.createElement("div");
+      dv.className = "mono";
+      dv.style.wordBreak = "break-all";
+      dv.textContent = v;
+      meta.append(dk, dv);
+    }
+
+    const argsSec = $("evDrawerArgsSec");
+    if (ev.args_json || ev.args_preview) {
+      argsSec.style.display = "flex";
+      const raw = ev.args_json || ev.args_preview;
+      try {
+        $("evDrawerArgsPre").textContent = JSON.stringify(JSON.parse(raw), null, 2);
+      } catch (_) {
+        $("evDrawerArgsPre").textContent = raw;
+      }
+    } else {
+      argsSec.style.display = "none";
+    }
+
+    const outSec = $("evDrawerOutSec");
+    const outPre = $("evDrawerOutPre");
+    if (ev.message || ev.result_preview) {
+      outSec.style.display = "flex";
+      const isErr = ev.status !== "ok";
+      $("evDrawerOutLabel").textContent = isErr ? "拦截 / 错误详情" : "输出摘要（脱敏）";
+      outPre.classList.toggle("is-err", isErr);
+      outPre.textContent = ev.message || ev.result_preview;
+      $("btnCopyEvSpill").style.display = ev.spill_path ? "inline-flex" : "none";
+    } else {
+      outSec.style.display = "none";
+    }
+
+    const isTrunc = Boolean(ev.args_truncated);
+    const canReplay = ev.kind === "invoke" && Boolean(ev.server) && Boolean(ev.tool) && !isTrunc;
+    $("btnReplayEvent").style.display = canReplay ? "inline-flex" : "none";
+    $("evDrawerFootHint").textContent = isTrunc
+      ? "参数超过 4 KiB 已截断，不支持原样重放"
+      : (canReplay ? "携带脱敏后的参数直接跳入调试台" : "");
+    $("eventDrawer").classList.add("open");
+  }
+
+  function closeEventDrawer() {
+    $("eventDrawer").classList.remove("open");
+    activeEventDetail = null;
+  }
+
+  function renderEvents(events, force) {
+    const q = (activityTab === "events" ? $("activitySearchInput").value : eventSearchText).trim().toLowerCase();
+    const filtered = events.filter((ev) => {
+      if (eventFilter === "ok" && ev.status !== "ok") return false;
+      if (eventFilter === "error" && ev.status !== "error") return false;
+      if (eventFilter === "blocked" && (ev.status === "ok" || ev.status === "error")) return false;
+      if (q) {
+        const hay = `${ev.kind || ""} ${ev.server || ""} ${ev.tool || ""} ${ev.status || ""} ${ev.args_preview || ""} ${ev.message || ""}`.toLowerCase();
+        if (!hay.includes(q)) return false;
+      }
+      return true;
+    });
+
+    const sig = JSON.stringify(filtered);
+    if (!force && sig === lastEventsSig) return;
+    lastEventsSig = sig;
+
+    const tbody = $("eventsBody");
+    tbody.textContent = "";
+    if (!filtered.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 6;
+      td.className = "empty";
+      td.textContent = events.length ? "当前筛选条件下无记录" : "尚无调用记录";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    for (const ev of filtered) {
+      const tr = document.createElement("tr");
+      tr.className = "clickable";
+      tr.addEventListener("click", () => openEventDrawer(ev));
+
+      const tdTime = document.createElement("td");
+      tdTime.className = "mono";
+      tdTime.style.whiteSpace = "nowrap";
+      tdTime.textContent = fmtTime(ev.time);
+      tr.appendChild(tdTime);
+
+      const tdSt = document.createElement("td");
+      const cls = ev.status === "ok" ? "ok" : (ev.status === "error" ? "err" : "warn");
+      tdSt.appendChild(makeTag(ev.status, cls));
+      tr.appendChild(tdSt);
+
+      const tdTarget = document.createElement("td");
+      const tgt = document.createElement("div");
+      tgt.className = "mono";
+      tgt.textContent = ev.tool ? `${ev.server}.${ev.tool}` : `${ev.kind}${ev.server ? " " + ev.server : ""}`;
+      tdTarget.appendChild(tgt);
+      if (ev.args_preview) {
+        const ap = document.createElement("span");
+        ap.className = "args-chip";
+        ap.textContent = ev.args_preview;
+        ap.title = ev.args_preview;
+        tdTarget.appendChild(ap);
+      }
+      tr.appendChild(tdTarget);
+
+      const tdGuard = document.createElement("td");
+      if (ev.redactions > 0) tdGuard.appendChild(makeTag(`脱敏 ${ev.redactions}`, "warn"));
+      if (ev.spilled) {
+        if (ev.redactions > 0) tdGuard.appendChild(document.createTextNode(" "));
+        tdGuard.appendChild(makeTag("溢写", ""));
+      }
+      if (!ev.redactions && !ev.spilled) tdGuard.textContent = "-";
+      tr.appendChild(tdGuard);
+
+      const tdDur = document.createElement("td");
+      tdDur.className = "num";
+      tdDur.textContent = (ev.kind === "invoke" || ev.kind === "sync") ? (ev.duration_ms > 0 ? `${ev.duration_ms}ms` : "<1ms") : "-";
+      tr.appendChild(tdDur);
+
+      const tdMsg = document.createElement("td");
+      tdMsg.style.color = "var(--text-2)";
+      tdMsg.style.maxWidth = "340px";
+      tdMsg.style.wordBreak = "break-word";
+      tdMsg.textContent = ev.message || (ev.result_preview ? ev.result_preview.slice(0, 72) : "-");
+      tr.appendChild(tdMsg);
+
+      tbody.appendChild(tr);
+    }
+  }
+
+  async function loadLogs(force = false) {
+    if (isAuthOpen()) return;
+    const srv = $("logServerFilter").value;
+    const q = (activityTab === "logs" ? $("activitySearchInput").value : logSearchText).trim();
+    const mySeq = ++logsReqSeq;
+    try {
+      const params = new URLSearchParams({ server: srv, q, limit: "256" });
+      const data = await apiFetch("/api/logs?" + params.toString());
+      if (mySeq !== logsReqSeq) return;
+      const logs = (data && data.logs) || [];
+      lastLogs = logs;
+      const sig = JSON.stringify(logs);
+      if (!force && sig === lastLogsSig) return;
+      lastLogsSig = sig;
+
+      const box = $("logsPane");
+      box.textContent = "";
+      if (!logs.length) {
+        const empty = document.createElement("div");
+        empty.className = "empty";
+        empty.textContent = (srv || q) ? "当前筛选条件下无运行日志" : "尚无下游运行日志（进程启动报错、警告与 stderr 输出会实时汇总至此）";
+        box.appendChild(empty);
+        return;
+      }
+
+      for (const entry of logs) {
+        const row = document.createElement("div");
+        row.className = "log-row" + (entry.level === "error" ? " lvl-error" : (entry.level === "warn" ? " lvl-warn" : ""));
+
+        const ts = document.createElement("span");
+        ts.className = "log-ts";
+        ts.textContent = fmtTime(entry.time);
+
+        const src = document.createElement("span");
+        src.className = "log-srv";
+        src.textContent = entry.server || "mcplazy";
+        src.title = entry.server || "mcplazy";
+
+        const txt = document.createElement("span");
+        txt.className = "log-txt";
+        txt.textContent = entry.line;
+
+        row.append(ts, src, txt);
+        box.appendChild(row);
+      }
+    } catch (e) {
+      if (mySeq === logsReqSeq && e.status !== 401) showToast("拉取日志失败: " + e.message);
+    }
+  }
+
+  // ==================== Server Config & Tool Policy Drawer ====================
+  function setDrawerTransport(tr) {
+    drawerTransport = tr;
+    for (const b of $("fTransportSeg").querySelectorAll("button")) {
+      b.classList.toggle("active", b.dataset.tr === tr);
+    }
+    $("fStdioFields").style.display = tr === "http" ? "none" : "flex";
+    $("fHttpFields").style.display = tr === "http" ? "flex" : "none";
+  }
+
+  function setDrawerTab(tab) {
+    drawerTab = tab;
+    for (const b of $("srvDrawerTabSeg").querySelectorAll("button")) {
+      b.classList.toggle("active", b.dataset.dtab === tab);
+    }
+    $("srvDrawerEditPane").style.display = tab === "edit" ? "flex" : "none";
+    $("srvDrawerPolicyPane").style.display = tab === "policy" ? "flex" : "none";
+    $("btnSaveSrvDrawer").textContent = (tab === "policy" && !drawerEditDirty) ? "保存策略" : "保存并热重载";
+    if (tab === "policy" && drawerOrigName) loadDrawerPolicyTools(drawerOrigName);
+  }
+
+  function addKVRow(container, deletedSet, existingKey, isExisting) {
+    const row = document.createElement("div");
+    row.className = "kv-row";
+    row.dataset.existing = isExisting ? "1" : "0";
+    if (isExisting) row.dataset.origKey = existingKey;
+
+    const kInp = document.createElement("input");
+    kInp.type = "text";
+    kInp.className = "mono";
+    kInp.placeholder = "KEY";
+    kInp.value = existingKey || "";
+    if (isExisting) kInp.readOnly = true;
+
+    const vInp = document.createElement("input");
+    vInp.type = "text";
+    vInp.className = "mono";
+    vInp.placeholder = isExisting ? "•••• (留空保持原值)" : "VALUE 或 ${ENV_VAR}";
+
+    const delBtn = document.createElement("button");
+    delBtn.type = "button";
+    delBtn.className = "btn xs danger";
+    delBtn.textContent = "×";
+    delBtn.addEventListener("click", () => {
+      drawerEditDirty = true;
+      if (isExisting && existingKey) deletedSet.add(existingKey);
+      row.remove();
+    });
+
+    row.append(kInp, vInp, delBtn);
+    container.appendChild(row);
+  }
+
+  function collectKVPatch(container, deletedSet) {
+    const patch = {};
+    for (const k of deletedSet) patch[k] = null;
+    for (const row of container.querySelectorAll(".kv-row")) {
+      const inputs = row.querySelectorAll("input");
+      const k = inputs[0].value.trim();
+      const v = inputs[1].value;
+      const isEx = row.dataset.existing === "1";
+      if (!k) continue;
+      if (isEx) {
+        if (v !== "") patch[k] = v; // empty preserves existing secret on disk
+      } else {
+        patch[k] = v;
+      }
+    }
+    return patch;
+  }
+
+  function globMatch(pat, str) {
+    let re = "^";
+    for (let i = 0; i < pat.length; i++) {
+      const c = pat[i];
+      if (c === "*") {
+        re += "[^/]*";
+      } else if (c === "?") {
+        re += "[^/]";
+      } else if (c === "[") {
+        let j = i + 1;
+        let cls = "[";
+        if (j < pat.length && (pat[j] === "^" || pat[j] === "!")) {
+          cls += "^";
+          j++;
+        }
+        let closed = false;
+        while (j < pat.length) {
+          if (pat[j] === "]" && j > i + 1) {
+            closed = true;
+            break;
+          }
+          if (pat[j] === "\\" && j + 1 < pat.length) {
+            cls += "\\" + pat[++j];
+          } else {
+            cls += pat[j];
+          }
+          j++;
+        }
+        if (closed) {
+          re += cls + "]";
+          i = j;
+        } else {
+          re += "\\[";
+        }
+      } else if (c === "\\" && i + 1 < pat.length) {
+        re += "\\" + pat[++i];
+      } else if (".+^${}()|".includes(c)) {
+        re += "\\" + c;
+      } else {
+        re += c;
+      }
+    }
+    re += "$";
+    try { return new RegExp(re).test(str); } catch (_) { return pat === str; }
+  }
+
+  function isWildcardPattern(pat) {
+    return pat.includes("*") || pat.includes("?") || pat.includes("[");
+  }
+
+  function renderPolicyToolsView() {
+    const box = $("fPolicyToolsList");
+    box.textContent = "";
+    const cached = drawerCachedTools || [];
+    const cachedNames = new Set(cached.map((x) => x.name));
+    const exactDenied = drawerDenyTools
+      .filter((pat) => !isWildcardPattern(pat) && !cachedNames.has(pat))
+      .map((name) => ({ name, description: "当前被 denyTools 禁用（重新开启并保存后点“同步”恢复索引）" }));
+    const tools = [].concat(cached, exactDenied);
+    if (!tools.length) {
+      const empty = document.createElement("div");
+      empty.className = "form-field-desc";
+      empty.textContent = "该服务尚无缓存工具，请先同步工具索引。";
+      box.appendChild(empty);
+      return;
+    }
+
+    for (const t of tools) {
+      const row = document.createElement("div");
+      row.className = "policy-tool-row";
+
+      const exactDeny = drawerDenyTools.includes(t.name);
+      const wildcardDeny = drawerDenyTools.some((pat) => isWildcardPattern(pat) && globMatch(pat, t.name));
+      const excludedByAllow = drawerAllowTools.length > 0 && !drawerAllowTools.some((pat) => globMatch(pat, t.name));
+
+      const info = document.createElement("div");
+      info.style.minWidth = "0";
+      const nm = document.createElement("div");
+      nm.className = "mono";
+      nm.style.fontWeight = "600";
+      nm.style.fontSize = "12px";
+      nm.style.display = "flex";
+      nm.style.alignItems = "center";
+      nm.style.gap = "6px";
+      nm.textContent = t.name;
+      if (wildcardDeny) nm.appendChild(makeTag("通配禁用", "err"));
+      else if (excludedByAllow) nm.appendChild(makeTag("未在 allow", "warn"));
+      info.appendChild(nm);
+      if (t.description) {
+        const d = document.createElement("div");
+        d.className = "srv-sub";
+        d.textContent = t.description;
+        info.appendChild(d);
+      }
+
+      const sw = document.createElement("label");
+      sw.className = "switch";
+      const chk = document.createElement("input");
+      chk.type = "checkbox";
+      chk.checked = !exactDeny && !wildcardDeny && !excludedByAllow;
+      chk.disabled = wildcardDeny || excludedByAllow;
+      chk.addEventListener("change", () => {
+        if (chk.checked) {
+          drawerDenyTools = drawerDenyTools.filter((x) => x !== t.name);
+        } else if (!drawerDenyTools.includes(t.name)) {
+          drawerDenyTools.push(t.name);
+        }
+        renderPolicyChips();
+      });
+      sw.appendChild(chk);
+
+      row.append(info, sw);
+      box.appendChild(row);
+    }
+  }
+
+  function renderPolicyChips() {
+    for (const [boxId, arr] of [["fAllowChips", drawerAllowTools], ["fDenyChips", drawerDenyTools]]) {
+      const box = $(boxId);
+      box.textContent = "";
+      if (!arr.length) {
+        const span = document.createElement("span");
+        span.className = "form-field-desc";
+        span.textContent = boxId === "fAllowChips" ? "未限制（放行全部未禁用工具）" : "无禁用规则";
+        box.appendChild(span);
+        continue;
+      }
+      arr.forEach((pat, idx) => {
+        const chip = document.createElement("span");
+        chip.className = "chip";
+        const txt = document.createElement("span");
+        txt.textContent = pat;
+        const rm = document.createElement("button");
+        rm.type = "button";
+        rm.textContent = "×";
+        rm.addEventListener("click", () => {
+          arr.splice(idx, 1);
+          renderPolicyChips();
+          renderPolicyToolsView();
+        });
+        chip.append(txt, rm);
+        box.appendChild(chip);
+      });
+    }
+  }
+
+  async function loadDrawerPolicyTools(serverName) {
+    const mySeq = ++policyReqSeq;
+    const box = $("fPolicyToolsList");
+    box.textContent = "";
+    const loading = document.createElement("div");
+    loading.className = "form-field-desc";
+    loading.textContent = "加载工具列表中...";
+    box.appendChild(loading);
+    try {
+      const data = await apiFetch("/api/tools?" + new URLSearchParams({ server: serverName, limit: "200" }).toString());
+      if (mySeq !== policyReqSeq || drawerOrigName !== serverName) return;
+      drawerCachedTools = (data && data.tools) || [];
+      renderPolicyToolsView();
+    } catch (_) {
+      if (mySeq === policyReqSeq) {
+        drawerCachedTools = [];
+        renderPolicyToolsView();
+      }
+    }
+  }
+
+  async function openServerDrawer(mode, serverName, initialTab = "edit") {
+    const mySeq = ++drawerReqSeq;
+    drawerDeleteArmed = false;
+    drawerEditDirty = false;
+    $("btnDeleteServer").textContent = "删除服务";
+
+    if (mode === "add") {
+      drawerMode = "add";
+      drawerOrigName = "";
+      drawerCachedTools = [];
+      drawerDeletedEnvKeys = new Set();
+      drawerDeletedHeaderKeys = new Set();
+      $("fEnvList").textContent = "";
+      $("fHeaderList").textContent = "";
+      $("srvDrawerTitle").textContent = "添加 MCP 服务";
+      $("srvDrawerTabSeg").style.display = "none";
+      $("btnDeleteServer").style.display = "none";
+      $("btnToggleServer").style.display = "none";
+      $("fSrvName").value = "";
+      $("fSrvDesc").value = "";
+      $("fSrvCmd").value = "";
+      $("fSrvDir").value = "";
+      $("fSrvArgs").value = "";
+      $("fSrvUrl").value = "";
+      $("fSrvTags").value = "";
+      $("fSrvIdle").value = "";
+      $("fSrvConc").value = "";
+      $("fKeepWarm").checked = false;
+      $("fInheritEnv").checked = true;
+      $("fValidateArgs").checked = true;
+      $("fRedactSecrets").checked = true;
+      $("fDisabled").checked = false;
+      drawerAllowTools = [];
+      drawerDenyTools = [];
+      setDrawerTransport("stdio");
+      setDrawerTab("edit");
+      $("serverDrawer").classList.add("open");
+      setTimeout(() => $("fSrvName").focus(), 30);
+      return;
+    }
+
+    try {
+      const ed = await apiFetch("/api/config/server?" + new URLSearchParams({ name: serverName }).toString());
+      if (mySeq !== drawerReqSeq) return;
+      drawerMode = "edit";
+      drawerOrigName = ed.name;
+      drawerCachedTools = [];
+      drawerDeletedEnvKeys = new Set();
+      drawerDeletedHeaderKeys = new Set();
+      $("fEnvList").textContent = "";
+      $("fHeaderList").textContent = "";
+
+      $("srvDrawerTitle").textContent = ed.name;
+      $("srvDrawerTabSeg").style.display = "inline-flex";
+      $("btnDeleteServer").style.display = "inline-flex";
+      $("btnToggleServer").style.display = "inline-flex";
+      $("btnToggleServer").textContent = ed.disabled ? "启用" : "禁用";
+      $("btnToggleServer").dataset.nextDisabled = ed.disabled ? "0" : "1";
+
+      $("fSrvName").value = ed.name || "";
+      $("fSrvDesc").value = ed.description || "";
+      $("fSrvCmd").value = ed.command || "";
+      $("fSrvDir").value = ed.dir || "";
+      $("fSrvArgs").value = (ed.args || []).join("\n");
+      $("fSrvUrl").value = ed.url || "";
+      $("fSrvTags").value = (ed.tags || []).join(", ");
+      $("fSrvIdle").value = ed.idle_timeout || "";
+      $("fSrvConc").value = ed.max_concurrent > 0 ? String(ed.max_concurrent) : "";
+      $("fKeepWarm").checked = Boolean(ed.keep_warm);
+      $("fInheritEnv").checked = Boolean(ed.inherit_env);
+      $("fValidateArgs").checked = Boolean(ed.validate_args);
+      $("fRedactSecrets").checked = Boolean(ed.redact_secrets);
+      $("fDisabled").checked = Boolean(ed.disabled);
+
+      drawerExistingEnvKeys = ed.env_keys || [];
+      drawerExistingHeaderKeys = ed.header_keys || [];
+      for (const k of drawerExistingEnvKeys) addKVRow($("fEnvList"), drawerDeletedEnvKeys, k, true);
+      for (const k of drawerExistingHeaderKeys) addKVRow($("fHeaderList"), drawerDeletedHeaderKeys, k, true);
+
+      drawerAllowTools = (ed.allow_tools || []).slice();
+      drawerDenyTools = (ed.deny_tools || []).slice();
+      renderPolicyChips();
+
+      setDrawerTransport(ed.transport === "http" ? "http" : "stdio");
+      setDrawerTab(initialTab);
+      $("serverDrawer").classList.add("open");
+    } catch (e) {
+      if (mySeq === drawerReqSeq && e.status !== 401) showToast("读取服务配置失败: " + e.message);
+    }
+  }
+
+  function closeServerDrawer() {
+    drawerReqSeq++;
+    policyReqSeq++;
+    $("serverDrawer").classList.remove("open");
+    drawerDeleteArmed = false;
+  }
+
+  async function saveServerDrawer() {
+    const btn = $("btnSaveSrvDrawer");
+    btn.disabled = true;
+    try {
+      if (drawerMode === "edit" && drawerTab === "policy" && !drawerEditDirty) {
+        await apiFetch("/api/config/server/policy", {
+          method: "POST",
+          headers: { "Content-Type": "application/json" },
+          body: JSON.stringify({
+            server: drawerOrigName,
+            allow_tools: drawerAllowTools,
+            deny_tools: drawerDenyTools,
+          }),
+        });
+        showToast(`已保存 ${drawerOrigName} 工具策略（如新放行工具请点“同步”）`);
+        closeServerDrawer();
+        lastToolsKey = "";
+        if (!streamConnected) await refreshState();
+        return;
+      }
+
+      const name = $("fSrvName").value.trim();
+      if (!name) {
+        showToast("请输入服务名");
+        return;
+      }
+      const args = $("fSrvArgs").value.split("\n").map((x) => x.trim()).filter(Boolean);
+      const tags = $("fSrvTags").value.split(",").map((x) => x.trim()).filter(Boolean);
+      const conc = parseInt($("fSrvConc").value.trim() || "0", 10);
+
+      const payload = {
+        original_name: drawerMode === "edit" ? drawerOrigName : "",
+        name,
+        transport: drawerTransport,
+        description: $("fSrvDesc").value.trim(),
+        command: $("fSrvCmd").value.trim(),
+        args,
+        dir: $("fSrvDir").value.trim(),
+        url: $("fSrvUrl").value.trim(),
+        tags,
+        allow_tools: drawerAllowTools,
+        deny_tools: drawerDenyTools,
+        idle_timeout: $("fSrvIdle").value.trim(),
+        max_concurrent: Number.isNaN(conc) || conc < 0 ? 0 : conc,
+        keep_warm: $("fKeepWarm").checked,
+        disabled: $("fDisabled").checked,
+        inherit_env: $("fInheritEnv").checked,
+        validate_args: $("fValidateArgs").checked,
+        redact_secrets: $("fRedactSecrets").checked,
+        env_patch: drawerTransport === "stdio" ? collectKVPatch($("fEnvList"), drawerDeletedEnvKeys) : {},
+        header_patch: drawerTransport === "http" ? collectKVPatch($("fHeaderList"), drawerDeletedHeaderKeys) : {},
+      };
+
+      await apiFetch("/api/config/server", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(payload),
+      });
+      showToast(drawerMode === "edit" ? `已更新 ${name} 并热重载` : `已添加 ${name} 并热重载`);
+      closeServerDrawer();
+      lastToolsKey = "";
+      if (!streamConnected) await refreshState();
+    } catch (e) {
+      if (e.status !== 401) showToast("保存失败: " + e.message);
+    } finally {
+      btn.disabled = false;
+    }
+  }
+
+  // ==================== Multi-Client Connect Templates ====================
+  function renderConnectSnippet(st) {
+    const origin = window.location.origin;
+    const httpEnabled = Boolean(st.mcp_http_enabled);
+    const hasTok = Boolean(getToken());
+    const cfgPath = st.config_path || "config.json";
+    const quotedCfg = /\s/.test(cfgPath) ? JSON.stringify(cfgPath) : cfgPath;
+
+    const bridgeEntry = httpEnabled
+      ? Object.assign({ command: "mcplazy", args: ["-connect", origin] }, hasTok ? { env: { MCPLAZY_AUTH_TOKEN: "<your-auth-token>" } } : {})
+      : { command: "mcplazy", args: ["-config", cfgPath] };
+
+    let hint = "", fileTag = "", snippet = "";
+    switch (activeConnectClient) {
+      case "cursor":
+        hint = httpEnabled
+          ? "Cursor 支持通过 stdio 桥接共享本守护进程池，多开窗口零重复拉进程。"
+          : "Cursor 直接以 stdio 启动 mcplazy（如需多窗口共享池请改用 -serve 模式）。";
+        fileTag = ".cursor/mcp.json";
+        snippet = JSON.stringify({ mcpServers: { mcplazy: bridgeEntry } }, null, 2);
+        break;
+      case "claude_desktop":
+        hint = "将下方片段合并到 Claude Desktop 配置文件中，重启 Claude Desktop 生效。";
+        fileTag = "claude_desktop_config.json";
+        snippet = JSON.stringify({ mcpServers: { mcplazy: bridgeEntry } }, null, 2);
+        break;
+      case "claude_code":
+        hint = "在终端直接运行以下命令即可将 mcplazy 注册到 Claude Code：";
+        fileTag = "CLI Command";
+        if (httpEnabled) {
+          snippet = hasTok
+            ? `claude mcp add --transport http mcplazy ${origin}/mcp --header "Authorization: Bearer <your-auth-token>"`
+            : `claude mcp add --transport http mcplazy ${origin}/mcp`;
+        } else {
+          snippet = `claude mcp add mcplazy -- mcplazy -config ${quotedCfg}`;
+        }
+        break;
+      case "vscode":
+        hint = "VS Code MCP 配置使用顶层 servers 字段（支持 stdio 桥接或直接 HTTP）：";
+        fileTag = ".vscode/mcp.json";
+        if (httpEnabled) {
+          const httpObj = { type: "http", url: `${origin}/mcp` };
+          if (hasTok) httpObj.headers = { Authorization: "Bearer ${input:mcplazy-token}" };
+          snippet = JSON.stringify({ servers: { mcplazy: httpObj } }, null, 2);
+        } else {
+          snippet = JSON.stringify({ servers: { mcplazy: Object.assign({ type: "stdio" }, bridgeEntry) } }, null, 2);
+        }
+        break;
+      default:
+        hint = httpEnabled
+          ? "MCP Streamable HTTP 端点，可直接用支持 HTTP 的客户端或 curl 验证："
+          : "当前运行在 -ui 独立控制台模式（未开放 /mcp），请用下方命令启动共享守护进程：";
+        fileTag = httpEnabled ? "Streamable HTTP" : "Shell";
+        if (httpEnabled) {
+          const authFlag = hasTok ? ` -H "Authorization: Bearer <your-auth-token>"` : "";
+          snippet = `Endpoint: ${origin}/mcp\n\ncurl -X POST ${origin}/mcp \\\n  -H "Content-Type: application/json"${authFlag} \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}'`;
+        } else {
+          snippet = `mcplazy -config ${quotedCfg} -serve 127.0.0.1:8787 -open`;
+        }
+        break;
+    }
+
+    $("connectClientHint").textContent = hint;
+    $("connectFilePathTag").textContent = fileTag;
+    $("connectSnippetPre").textContent = snippet;
+  }
+
+  function renderConnect(st) {
+    renderConnectSnippet(st);
+
+    const servers = [].concat(st.servers || [], st.disabled_servers || []);
+    const sig = JSON.stringify(servers);
+    if (sig === lastConfigSig) return;
+    lastConfigSig = sig;
+
+    const tbody = $("configBody");
+    tbody.textContent = "";
+    if (!servers.length) {
+      const tr = document.createElement("tr");
+      const td = document.createElement("td");
+      td.colSpan = 5;
+      td.className = "empty";
+      td.textContent = "无已配置服务";
+      tr.appendChild(td);
+      tbody.appendChild(tr);
+      return;
+    }
+
+    for (const s of servers) {
+      const tr = document.createElement("tr");
+
+      const tdName = document.createElement("td");
+      tdName.className = "mono";
+      tdName.style.fontWeight = "600";
+      tdName.textContent = s.name;
+      if (s.disabled) {
+        tdName.appendChild(document.createTextNode(" "));
+        tdName.appendChild(makeTag("disabled", ""));
+      }
+      tr.appendChild(tdName);
+
+      const tdTarget = document.createElement("td");
+      tdTarget.className = "mono";
+      tdTarget.style.color = "var(--text-2)";
+      tdTarget.textContent = s.target || "-";
+      tr.appendChild(tdTarget);
+
+      const tdLim = document.createElement("td");
+      tdLim.className = "mono";
+      tdLim.textContent = `${s.idle_timeout || "-"} / ${s.max_concurrent > 0 ? s.max_concurrent : "∞"}`;
+      tr.appendChild(tdLim);
+
+      const tdPol = document.createElement("td");
+      const flags = [];
+      if (s.validate_args) flags.push("schema");
+      if (s.redact_secrets) flags.push("redact");
+      if (!s.inherit_env && s.transport !== "http") flags.push("env-isolated");
+      if (s.allow_tools && s.allow_tools.length) flags.push(`allow:${s.allow_tools.length}`);
+      if (s.deny_tools && s.deny_tools.length) flags.push(`deny:${s.deny_tools.length}`);
+      tdPol.textContent = flags.length ? flags.join(" · ") : "-";
+      tdPol.style.color = "var(--text-2)";
+      tr.appendChild(tdPol);
+
+      const tdKeys = document.createElement("td");
+      tdKeys.className = "mono";
+      const allKeys = [].concat(s.env_keys || [], s.header_keys || []);
+      tdKeys.textContent = allKeys.length ? allKeys.map((k) => `${k}=••••`).join(", ") : "-";
+      tdKeys.style.color = "var(--text-3)";
+      tr.appendChild(tdKeys);
+
+      tbody.appendChild(tr);
+    }
+  }
+
+  // ==================== Actions & State Refresh ====================
+  async function refreshState(verifyAuth = false) {
+    if (refreshInFlight) return false;
+    if (!verifyAuth && (document.visibilityState === "hidden" || isAuthOpen())) return false;
+    refreshInFlight = true;
+    try {
+      const st = await apiFetch("/api/state", { _verifyAuth: verifyAuth });
+      renderState(st);
+      return true;
+    } catch (e) {
+      setOnline(false, e.status === 401 ? "未鉴权" : "离线");
+      return false;
+    } finally {
+      refreshInFlight = false;
+    }
+  }
+
+  async function doServerAction(serverName, url, body, okMsg) {
+    if (busyServers.has(serverName)) return;
+    busyServers.add(serverName);
+    if (lastState) {
+      const tm = (lastState.servers || []).reduce((acc, x) => acc + (x.memory_mb || 0), 0);
+      renderServers(lastState.servers || [], tm, true);
+    }
+    try {
+      await apiFetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+      showToast(okMsg);
+      lastToolsKey = "";
+      if (!streamConnected) await refreshState();
+      if (currentView === "playground") await loadTools(true);
+    } catch (e) {
+      if (e.status !== 401) showToast("操作失败: " + e.message);
+    } finally {
+      busyServers.delete(serverName);
+      if (lastState) {
+        const tm = (lastState.servers || []).reduce((acc, x) => acc + (x.memory_mb || 0), 0);
+        renderServers(lastState.servers || [], tm, true);
+      }
+    }
+  }
+
+  async function doGlobalAction(url, body, okMsg, btn, busyLabel) {
+    if (btn && btn.dataset.busy === "1") return false;
+    const prevText = btn ? btn.textContent : "";
+    if (btn) {
+      btn.dataset.busy = "1";
+      btn.disabled = true;
+      if (busyLabel) btn.textContent = busyLabel;
+    }
+    try {
+      const data = await apiFetch(url, {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify(body || {}),
+      });
+      if (data && data.errors && Object.keys(data.errors).length > 0) {
+        const okN = data.counts ? Object.keys(data.counts).length : 0;
+        showToast(`同步完成: ${okN} 成功, ${Object.keys(data.errors).length} 失败`);
+      } else {
+        showToast(okMsg);
+      }
+      lastToolsKey = "";
+      if (!streamConnected) await refreshState();
+      if (currentView === "playground") await loadTools(true);
+      if (currentView === "activity" && activityTab === "logs") await loadLogs(true);
+      return true;
+    } catch (e) {
+      if (e.status !== 401) showToast("操作失败: " + e.message);
+      return false;
+    } finally {
+      if (btn) {
+        delete btn.dataset.busy;
+        if (busyLabel) btn.textContent = prevText;
+        btn.disabled = (btn === $("btnReload")) ? !(lastState && lastState.config_writable) : false;
+      }
+    }
+  }
+
+  // ==================== Event Bindings ====================
+  $("btnSyncAll").addEventListener("click", () => doGlobalAction("/api/servers/sync", { server: "*" }, "已同步全部工具索引", $("btnSyncAll"), "同步中..."));
+  $("btnReload").addEventListener("click", () => doGlobalAction("/api/reload", {}, "配置已热重载", $("btnReload"), "重载中..."));
+  $("btnStopAll").addEventListener("click", () => doGlobalAction("/api/servers/stop", { server: "*" }, "已停止全部服务", $("btnStopAll"), "停止中..."));
+
+  $("btnAddServer").addEventListener("click", () => openServerDrawer("add", "", "edit"));
+  $("btnCloseSrvDrawer").addEventListener("click", closeServerDrawer);
+  $("btnCancelSrvDrawer").addEventListener("click", closeServerDrawer);
+  $("serverDrawer").addEventListener("click", (e) => { if (e.target === $("serverDrawer")) closeServerDrawer(); });
+  $("fTransportSeg").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-tr]");
+    if (b && b.dataset.tr !== drawerTransport) { drawerEditDirty = true; setDrawerTransport(b.dataset.tr); }
+  });
+  $("srvDrawerEditPane").addEventListener("input", () => { drawerEditDirty = true; });
+  $("srvDrawerEditPane").addEventListener("change", () => { drawerEditDirty = true; });
+  $("srvDrawerTabSeg").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-dtab]");
+    if (b) setDrawerTab(b.dataset.dtab);
+  });
+  $("btnAddEnvRow").addEventListener("click", () => addKVRow($("fEnvList"), drawerDeletedEnvKeys, "", false));
+  $("btnAddHeaderRow").addEventListener("click", () => addKVRow($("fHeaderList"), drawerDeletedHeaderKeys, "", false));
+  $("btnAddAllowRule").addEventListener("click", () => {
+    const v = $("fAllowInput").value.trim();
+    if (!v) return;
+    if (!drawerAllowTools.includes(v)) drawerAllowTools.push(v);
+    $("fAllowInput").value = "";
+    renderPolicyChips();
+    renderPolicyToolsView();
+  });
+  $("btnAddDenyRule").addEventListener("click", () => {
+    const v = $("fDenyInput").value.trim();
+    if (!v) return;
+    if (!drawerDenyTools.includes(v)) drawerDenyTools.push(v);
+    $("fDenyInput").value = "";
+    renderPolicyChips();
+    renderPolicyToolsView();
+  });
+  $("fAllowInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("btnAddAllowRule").click(); } });
+  $("fDenyInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("btnAddDenyRule").click(); } });
+  $("btnSaveSrvDrawer").addEventListener("click", saveServerDrawer);
+  $("btnToggleServer").addEventListener("click", async () => {
+    if (!drawerOrigName) return;
+    const nextDis = $("btnToggleServer").dataset.nextDisabled === "1";
+    const ok = await doGlobalAction("/api/config/server/toggle", { server: drawerOrigName, disabled: nextDis }, nextDis ? `已禁用 ${drawerOrigName}` : `已启用 ${drawerOrigName}`, $("btnToggleServer"));
+    if (ok) closeServerDrawer();
+  });
+  $("btnDeleteServer").addEventListener("click", async () => {
+    if (!drawerOrigName) return;
+    if (!drawerDeleteArmed) {
+      drawerDeleteArmed = true;
+      $("btnDeleteServer").textContent = "再次点击确认删除";
+      return;
+    }
+    const ok = await doGlobalAction("/api/config/server/delete", { server: drawerOrigName }, `已删除 ${drawerOrigName}`, $("btnDeleteServer"), "删除中...");
+    if (ok) {
+      closeServerDrawer();
+    } else {
+      drawerDeleteArmed = false;
+      $("btnDeleteServer").textContent = "删除服务";
+    }
+  });
+
+  // Event Detail Drawer
+  $("btnCloseEvDrawer").addEventListener("click", closeEventDrawer);
+  $("btnEvDrawerCloseFoot").addEventListener("click", closeEventDrawer);
+  $("eventDrawer").addEventListener("click", (e) => { if (e.target === $("eventDrawer")) closeEventDrawer(); });
+  $("btnCopyEvArgs").addEventListener("click", () => copyText($("evDrawerArgsPre").textContent, "已复制参数"));
+  $("btnCopyEvSpill").addEventListener("click", () => {
+    if (activeEventDetail && activeEventDetail.spill_path) copyText(activeEventDetail.spill_path, "已复制溢写路径");
+  });
+  $("btnReplayEvent").addEventListener("click", () => {
+    if (!activeEventDetail || !activeEventDetail.server || !activeEventDetail.tool) return;
+    const srv = activeEventDetail.server;
+    pendingReplay = {
+      server: srv,
+      tool: activeEventDetail.tool,
+      argsJSON: activeEventDetail.args_json || "{}",
+    };
+    closeEventDrawer();
+    $("toolServerFilter").value = srv;
+    $("toolSearchInput").value = "";
+    lastToolsKey = "";
+    switchView("playground");
+  });
+
+  // Import Modal
+  $("btnOpenImport").addEventListener("click", () => {
+    $("importModal").classList.add("open");
+    setTimeout(() => $("importJsonInput").focus(), 30);
+  });
+  $("btnCancelImport").addEventListener("click", () => $("importModal").classList.remove("open"));
+  $("importModal").addEventListener("click", (e) => { if (e.target === $("importModal")) $("importModal").classList.remove("open"); });
+  $("btnSubmitImport").addEventListener("click", async () => {
+    const raw = $("importJsonInput").value.trim();
+    if (!raw) { showToast("请先粘贴 JSON 配置"); return; }
+    let parsed;
+    try { parsed = JSON.parse(raw); } catch (e) { showToast("JSON 语法错误: " + e.message); return; }
+
+    const btn = $("btnSubmitImport");
+    btn.disabled = true;
+    btn.textContent = "导入中...";
+    try {
+      const res = await apiFetch("/api/config/import", {
+        method: "POST",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ json: parsed, overwrite: $("importOverwrite").checked }),
+      });
+      const imp = (res && res.imported) || [];
+      const skp = (res && res.skipped) || [];
+      $("importModal").classList.remove("open");
+      $("importJsonInput").value = "";
+      showToast(`已导入 ${imp.length} 个服务` + (skp.length ? `，跳过 ${skp.length} 个` : ""));
+      lastToolsKey = "";
+      if (!streamConnected) await refreshState();
+    } catch (e) {
+      if (e.status !== 401) showToast("导入失败: " + e.message);
+    } finally {
+      btn.disabled = false;
+      btn.textContent = "导入并热重载";
+    }
+  });
+
+  // Activity & Logs
+  $("btnClearActivity").addEventListener("click", () => {
+    if (activityTab === "logs") doGlobalAction("/api/logs/clear", {}, "已清空运行日志", $("btnClearActivity"));
+    else doGlobalAction("/api/events/clear", {}, "已清空调用流水", $("btnClearActivity"));
+  });
+  $("btnCopyLogs").addEventListener("click", () => {
+    if (!lastLogs.length) { showToast("暂无日志可复制"); return; }
+    const text = lastLogs.slice().reverse().map((l) => `${fmtTime(l.time)} [${l.server || "mcplazy"}] ${l.line}`).join("\n");
+    copyText(text, `已复制 ${lastLogs.length} 条日志`);
+  });
+
+  $("btnAutoRefresh").addEventListener("click", () => {
+    liveEnabled = !liveEnabled;
+    if (liveEnabled) {
+      startStream();
+      refreshState();
+    } else {
+      stopStream();
+    }
+    updateLiveButton();
+  });
+
+  // Playground bindings
+  $("pgInputModeSeg").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-mode]");
+    if (b) setPgInputMode(b.dataset.mode, true);
+  });
+  $("toolSearchInput").addEventListener("input", () => {
+    clearTimeout(toolsDebounce);
+    toolsDebounce = setTimeout(() => loadTools(false), 160);
+  });
+  $("toolServerFilter").addEventListener("change", () => loadTools(true));
+  $("pgArgsInput").addEventListener("input", validateArgsEditor);
+  $("btnFormatArgs").addEventListener("click", () => {
+    const val = validateArgsEditor();
+    if (val === null) { showToast("JSON 语法有误，无法格式化"); return; }
+    $("pgArgsInput").value = JSON.stringify(val, null, 2);
+  });
+  $("btnFillTemplate").addEventListener("click", () => {
+    if (selectedTool) {
+      $("pgArgsInput").value = JSON.stringify(buildArgTemplate(selectedTool.inputSchema), null, 2);
+      validateArgsEditor();
+      if (pgInputMode === "form") renderSchemaForm(selectedTool.inputSchema);
+    }
+  });
+  $("btnRunTool").addEventListener("click", runSelectedTool);
+  $("pgArgsInput").addEventListener("keydown", (e) => {
+    if ((e.ctrlKey || e.metaKey) && e.key === "Enter") {
+      e.preventDefault();
+      runSelectedTool();
+      return;
+    }
+    if (e.key === "Tab" && !e.shiftKey && !e.ctrlKey && !e.metaKey && !e.altKey) {
+      e.preventDefault();
+      const ta = $("pgArgsInput");
+      const start = ta.selectionStart;
+      const end = ta.selectionEnd;
+      ta.value = ta.value.slice(0, start) + "  " + ta.value.slice(end);
+      ta.selectionStart = ta.selectionEnd = start + 2;
+      validateArgsEditor();
+    }
+  });
+  $("pgResultModeSeg").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-mode]");
+    if (!btn) return;
+    pgResultMode = btn.dataset.mode;
+    for (const b of $("pgResultModeSeg").querySelectorAll("button")) b.classList.toggle("active", b === btn);
+    if (lastInvokeOutcome) renderInvokeOutcome(lastInvokeOutcome);
+  });
+  $("btnCopyResult").addEventListener("click", () => copyText($("pgResultPre").textContent, "已复制响应内容"));
+  $("btnCopySpillPath").addEventListener("click", () => {
+    if (lastInvokeOutcome && lastInvokeOutcome.spill_path) copyText(lastInvokeOutcome.spill_path, "已复制溢写文件路径");
+  });
+
+  // Connect client switcher
+  $("clientTemplateSeg").addEventListener("click", (e) => {
+    const b = e.target.closest("button[data-client]");
+    if (!b) return;
+    activeConnectClient = b.dataset.client;
+    for (const btn of $("clientTemplateSeg").querySelectorAll("button")) btn.classList.toggle("active", btn === b);
+    if (lastState) renderConnectSnippet(lastState);
+  });
+  $("btnCopyConnectSnippet").addEventListener("click", () => copyText($("connectSnippetPre").textContent, "已复制接入配置"));
+
+  // Activity filters
+  $("eventFilterSeg").addEventListener("click", (e) => {
+    const btn = e.target.closest("button[data-filter]");
+    if (!btn) return;
+    eventFilter = btn.dataset.filter;
+    for (const b of $("eventFilterSeg").querySelectorAll("button")) b.classList.toggle("active", b === btn);
+    if (lastState) renderEvents(lastState.events || [], true);
+  });
+  $("logServerFilter").addEventListener("change", () => loadLogs(true));
+  $("activitySearchInput").addEventListener("input", () => {
+    if (activityTab === "logs") {
+      logSearchText = $("activitySearchInput").value;
+      clearTimeout(logsDebounce);
+      logsDebounce = setTimeout(() => loadLogs(true), 160);
+    } else {
+      eventSearchText = $("activitySearchInput").value;
+      if (lastState) renderEvents(lastState.events || [], true);
+    }
+  });
+
+  // Auth modal
+  $("btnAuthSubmit").addEventListener("click", async () => {
+    const val = $("authInput").value.trim();
+    if (!val) return;
+    $("btnAuthSubmit").disabled = true;
+    safeSet(sessionStorage, TOKEN_KEY, val);
+    const ok = await refreshState(true);
+    $("btnAuthSubmit").disabled = false;
+    if (ok) {
+      $("authInput").value = "";
+      $("authError").style.display = "none";
+      $("authModal").classList.remove("open");
+      updateAuthButton();
+      lastToolsKey = "";
+      if (liveEnabled) startStream();
+      if (currentView === "playground") await loadTools(true);
+      if (currentView === "activity" && activityTab === "logs") await loadLogs(true);
+    } else {
+      safeDel(sessionStorage, TOKEN_KEY);
+      updateAuthButton();
+      $("authInput").select();
+    }
+  });
+  $("authInput").addEventListener("keydown", (e) => { if (e.key === "Enter") $("btnAuthSubmit").click(); });
+  $("btnLogout").addEventListener("click", () => {
+    stopStream();
+    safeDel(sessionStorage, TOKEN_KEY);
+    updateAuthButton();
+    showToast("已退出鉴权");
+    refreshState();
+  });
+
+  // Keyboard shortcuts
+  document.addEventListener("keydown", (e) => {
+    if (e.key === "Escape") {
+      if ($("serverDrawer").classList.contains("open")) { closeServerDrawer(); return; }
+      if ($("eventDrawer").classList.contains("open")) { closeEventDrawer(); return; }
+      if ($("importModal").classList.contains("open")) { $("importModal").classList.remove("open"); return; }
+    }
+    if (isOverlayOpen() || e.ctrlKey || e.metaKey || e.altKey) return;
+    const tag = document.activeElement && document.activeElement.tagName;
+    if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
+    if (e.key === "1") switchView("servers");
+    else if (e.key === "2") switchView("playground");
+    else if (e.key === "3") switchView("activity");
+    else if (e.key === "4") switchView("connect");
+    else if (e.key === "/") {
+      e.preventDefault();
+      if (currentView === "activity") $("activitySearchInput").focus();
+      else { switchView("playground"); $("toolSearchInput").focus(); }
+    } else if (e.key === "r") {
+      refreshState();
+      if (currentView === "activity" && activityTab === "logs") loadLogs(true);
+      showToast("已刷新");
+    }
+  });
+
+  document.addEventListener("visibilitychange", () => {
+    if (document.visibilityState === "hidden") {
+      stopStream();
+    } else if (liveEnabled && !isAuthOpen()) {
+      startStream();
+      refreshState();
+    }
+  });
+
+  // Init: start SSE stream + initial tool load; lightweight fallback timer runs only when SSE is disconnected.
+  setPgInputMode("form", false);
+  refreshState().then((ok) => {
+    if (ok) {
+      loadTools(true);
+      if (liveEnabled) startStream();
+    }
+  });
+  fallbackPollTimer = setInterval(() => {
+    if (!liveEnabled || isAuthOpen() || document.visibilityState === "hidden") return;
+    if (streamConnected) {
+      refreshLiveTimestamps();
+    } else {
+      refreshState();
+    }
+  }, 2000);
+})();
+</script>
+</body>
+</html>

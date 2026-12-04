@@ -8,6 +8,7 @@ import (
 	"io"
 	"os"
 	"os/exec"
+	"strings"
 	"sync"
 	"sync/atomic"
 	"testing"
@@ -51,7 +52,7 @@ func TestHelperProcess(t *testing.T) {
 			resp, _ := jsonrpc.NewResponse(msg.ID, map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "mock-mcp", "version": "0.4.3"},
+				"serverInfo":      map[string]any{"name": "mock-mcp", "version": "0.7.9"},
 			})
 			_ = writer.WriteMessage(resp)
 
@@ -82,6 +83,18 @@ func TestHelperProcess(t *testing.T) {
 				gc.Stdout = os.Stdout
 				gc.Stderr = os.Stderr
 				_ = gc.Start()
+			case "reverse_ping":
+				srvReq := &jsonrpc.Message{
+					JSONRPC: jsonrpc.Version,
+					ID:      json.RawMessage(`"srv-ping-1"`),
+					Method:  "ping",
+				}
+				_ = writer.WriteMessage(srvReq)
+				reply, rErr := reader.ReadMessage()
+				if rErr != nil || !reply.IsResponse() || reply.Error != nil {
+					_ = writer.WriteMessage(jsonrpc.NewErrorResponse(msg.ID, jsonrpc.CodeInternalError, "client failed to answer server ping"))
+					continue
+				}
 			case "slow":
 				time.Sleep(250 * time.Millisecond)
 			}
@@ -231,30 +244,15 @@ func TestPoolLRUEvictionKeepWarmAndConcurrencyLimit(t *testing.T) {
 		}
 	}
 
-	// Wait past idleTimeout: "b" should be reaped, while "warm" remains running.
-	// The reaper transitions b to StateStopping and only reports StateStopped after
-	// the child process has fully exited, which can take longer than idleTimeout on
-	// slow/loaded CI runners, so poll instead of asserting after a fixed sleep.
-	deadline := time.Now().Add(5 * time.Second)
-	for {
-		var bStat ServerStats
-		bStopped := false
-		for _, st := range p.Stats() {
-			if st.Name == "warm" && st.State != StateRunning {
-				t.Fatalf("expected keepWarm server exempt from idle reaper, got %+v", st)
-			}
-			if st.Name == "b" {
-				bStat = st
-				bStopped = st.State == StateStopped
-			}
+	// Wait past idleTimeout: "b" should be reaped, while "warm" remains running!
+	time.Sleep(250 * time.Millisecond)
+	for _, st := range p.Stats() {
+		if st.Name == "warm" && st.State != StateRunning {
+			t.Fatalf("expected keepWarm server exempt from idle reaper, got %+v", st)
 		}
-		if bStopped {
-			break
+		if st.Name == "b" && st.State != StateStopped {
+			t.Fatalf("expected non-keepWarm server b reaped, got %+v", st)
 		}
-		if time.Now().After(deadline) {
-			t.Fatalf("expected non-keepWarm server b reaped, got %+v", bStat)
-		}
-		time.Sleep(20 * time.Millisecond)
 	}
 
 	// Verify MaxConcurrent=1 serializes concurrent calls on "b" without failing.
@@ -522,5 +520,116 @@ func TestPoolIntentionalStopDoesNotTripCircuitBreaker(t *testing.T) {
 	st := p.Stats()[0]
 	if st.CircuitState != CircuitClosed || st.CircuitTrips != 0 {
 		t.Fatalf("intentional StopServer must not trip circuit breaker, got %+v", st)
+	}
+}
+
+func TestPoolRepliesToDownstreamServerPingRequest(t *testing.T) {
+	cfg := &config.Config{
+		IdleTimeout:    config.Duration{Duration: 10 * time.Second},
+		StartupTimeout: config.Duration{Duration: 5 * time.Second},
+		CallTimeout:    config.Duration{Duration: 3 * time.Second},
+		ReapInterval:   config.Duration{Duration: 5 * time.Second},
+		Servers: map[string]config.ServerConfig{
+			"mock": mockServerCfg("rping"),
+		},
+	}
+	cfg.ApplyDefaults("")
+
+	var stderr bytes.Buffer
+	p := New(cfg, &stderr)
+	defer p.Close()
+
+	raw, err := p.Call(context.Background(), "mock", "tools/call", map[string]any{"name": "reverse_ping"})
+	if err != nil || !strings.Contains(string(raw), "ok:reverse_ping:rping") {
+		t.Fatalf("expected server-initiated ping request to be answered cleanly, got raw=%s err=%v", raw, err)
+	}
+}
+
+func TestPoolConcurrentColdStartAtMaxRunningBudget(t *testing.T) {
+	warmCfg := mockServerCfg("warm")
+	warmCfg.KeepWarm = true
+
+	cfg := &config.Config{
+		IdleTimeout:       config.Duration{Duration: 30 * time.Second},
+		StartupTimeout:    config.Duration{Duration: 5 * time.Second},
+		CallTimeout:       config.Duration{Duration: 5 * time.Second},
+		ReapInterval:      config.Duration{Duration: 5 * time.Second},
+		MaxRunningServers: 2,
+		Servers: map[string]config.ServerConfig{
+			"warm": warmCfg,
+			"b":    mockServerCfg("b"),
+		},
+	}
+	cfg.ApplyDefaults("")
+
+	var stderr bytes.Buffer
+	p := New(cfg, &stderr)
+	defer p.Close()
+
+	// Occupy 1 of 2 slots permanently with keepWarm server.
+	if _, err := p.Call(context.Background(), "warm", "tools/call", map[string]any{"name": "echo"}); err != nil {
+		t.Fatalf("warm start failed: %v", err)
+	}
+
+	// Repeatedly stop "b" and hammer it with concurrent cold starts at exact maxRunningServers=2 budget.
+	for round := 0; round < 12; round++ {
+		p.StopServer("b")
+		var wg sync.WaitGroup
+		errCh := make(chan error, 8)
+		for i := 0; i < 8; i++ {
+			wg.Add(1)
+			go func() {
+				defer wg.Done()
+				_, err := p.Call(context.Background(), "b", "tools/call", map[string]any{"name": "echo"})
+				if err != nil {
+					errCh <- err
+				}
+			}()
+		}
+		wg.Wait()
+		close(errCh)
+		for err := range errCh {
+			t.Fatalf("round %d concurrent cold-start failed spuriously: %v", round+1, err)
+		}
+	}
+}
+
+func TestPoolRetiredManagedServerRejectsLateAcquire(t *testing.T) {
+	cfg := &config.Config{
+		IdleTimeout:    config.Duration{Duration: 30 * time.Second},
+		StartupTimeout: config.Duration{Duration: 5 * time.Second},
+		CallTimeout:    config.Duration{Duration: 5 * time.Second},
+		ReapInterval:   config.Duration{Duration: 5 * time.Second},
+		Servers: map[string]config.ServerConfig{
+			"ephemeral": mockServerCfg("v1"),
+		},
+	}
+	cfg.ApplyDefaults("")
+
+	var stderr bytes.Buffer
+	p := New(cfg, &stderr)
+	defer p.Close()
+
+	oldMS, ok := p.getServer("ephemeral")
+	if !ok {
+		t.Fatalf("expected ephemeral server")
+	}
+
+	// Reload removes "ephemeral" and retires oldMS.
+	cfg2 := &config.Config{
+		IdleTimeout:    config.Duration{Duration: 30 * time.Second},
+		StartupTimeout: config.Duration{Duration: 5 * time.Second},
+		CallTimeout:    config.Duration{Duration: 5 * time.Second},
+		ReapInterval:   config.Duration{Duration: 5 * time.Second},
+		Servers: map[string]config.ServerConfig{
+			"other": mockServerCfg("v2"),
+		},
+	}
+	cfg2.ApplyDefaults("")
+	p.Reload(cfg2)
+
+	// A racing acquire() holding oldMS must fail cleanly without spawning an orphaned process.
+	if _, _, _, err := p.acquire(context.Background(), oldMS); err == nil || !strings.Contains(err.Error(), "reloaded or removed") {
+		t.Fatalf("expected retired managedServer acquire to fail cleanly, got err=%v", err)
 	}
 }
