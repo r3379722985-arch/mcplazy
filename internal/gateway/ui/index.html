@@ -695,6 +695,42 @@
     .tool-list { max-height: 260px; }
     .log-row { grid-template-columns: 62px 80px minmax(0, 1fr); }
   }
+
+  .approval-bar {
+    display: none;
+    flex-direction: column;
+    gap: 8px;
+    margin-bottom: 14px;
+    padding: 12px 14px;
+    border-radius: 8px;
+    border: 1px solid var(--warn, #d97706);
+    background: var(--panel);
+  }
+  .approval-bar-head {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    font-size: 12.5px;
+    font-weight: 600;
+  }
+  .approval-item {
+    display: flex;
+    align-items: center;
+    justify-content: space-between;
+    gap: 12px;
+    padding: 8px 10px;
+    border-radius: 6px;
+    border: 1px solid var(--border);
+    background: var(--panel-subtle);
+    flex-wrap: wrap;
+  }
+  .approval-meta {
+    display: flex;
+    flex-direction: column;
+    gap: 3px;
+    min-width: 0;
+    flex: 1;
+  }
 </style>
 </head>
 <body>
@@ -706,7 +742,7 @@
           <svg class="icon" viewBox="0 0 24 24" style="width:13px;height:13px"><path d="M7 8l4 4-4 4"/><path d="M13 16h4"/></svg>
         </div>
         <span class="brand-name">mcplazy</span>
-        <span class="brand-ver" id="versionText">v0.7.9</span>
+        <span class="brand-ver" id="versionText">v1.2.0</span>
       </div>
       <span class="dot" id="statusDot" title="在线"></span>
     </div>
@@ -767,6 +803,14 @@
     </header>
 
     <main class="content">
+      <div class="approval-bar" id="approvalBar">
+        <div class="approval-bar-head">
+          <span id="approvalBarTitle">待人工审批调用</span>
+          <span class="mono" style="font-size:11px;color:var(--text-3)">HITL 审批门 · 挂起等待操作员决策</span>
+        </div>
+        <div id="approvalList" style="display:flex;flex-direction:column;gap:6px"></div>
+      </div>
+
       <!-- View 1: Servers -->
       <section class="view active" id="view-servers">
         <div class="metrics-strip">
@@ -873,6 +917,7 @@
                 </div>
                 <button class="btn xs" id="btnFormatArgs" disabled>格式化</button>
                 <button class="btn xs" id="btnFillTemplate" disabled>重置</button>
+                <button class="btn xs" id="btnExportTypes" title="导出当前筛选服务的 Code Mode TypeScript (.d.ts) 类型声明">导出 .d.ts</button>
                 <button class="btn xs primary" id="btnRunTool" disabled>运行 · Ctrl↵</button>
               </div>
             </div>
@@ -881,6 +926,7 @@
             </div>
             <div class="pg-body" id="pgWorkspace" style="display:none">
               <div style="font-size:12.5px;color:var(--text-2)" id="pgToolDesc"></div>
+              <div id="pgToolMetaBar" style="display:none;flex-wrap:wrap;gap:6px;align-items:center"></div>
 
               <div class="pg-section" id="pgFormSection">
                 <div class="pg-label">
@@ -989,6 +1035,9 @@
                 <button data-client="vscode">VS Code</button>
                 <button data-client="http">HTTP / cURL</button>
               </div>
+              <select id="connectProfileSelect" style="display:none;max-width:170px" title="选择接入的虚拟权限视图 (Profile)">
+                <option value="">默认全局视图 (/mcp)</option>
+              </select>
             </div>
             <button class="btn xs primary" id="btnCopyConnectSnippet">复制配置</button>
           </div>
@@ -998,6 +1047,27 @@
               <span class="tag" id="connectFilePathTag">-</span>
             </div>
             <pre class="code" id="connectSnippetPre"></pre>
+          </div>
+        </div>
+
+        <div class="panel" id="profilesPanel" style="display:none">
+          <div class="panel-bar">
+            <span class="panel-title">虚拟权限视图 (Profiles)</span>
+            <span class="toolbar-meta">通过 /mcp/&lt;profile&gt; 或 -profile &lt;name&gt; 暴露最小权限子集</span>
+          </div>
+          <div class="table-wrap">
+            <table>
+              <thead>
+                <tr>
+                  <th>Profile</th>
+                  <th>接入路径</th>
+                  <th>可见服务</th>
+                  <th>策略规则</th>
+                  <th>说明</th>
+                </tr>
+              </thead>
+              <tbody id="profilesBody"></tbody>
+            </table>
           </div>
         </div>
 
@@ -1085,6 +1155,21 @@
           <div class="form-field-desc">支持 <code>${VAR}</code> 插值；已有密钥留空保持原值不变，点击 × 删除。</div>
           <div class="kv-editor" id="fEnvList"></div>
         </div>
+
+        <div style="display:grid;grid-template-columns:repeat(3,minmax(0,1fr));gap:10px">
+          <div class="form-field">
+            <span class="form-field-label">内存硬上限 MB</span>
+            <input type="number" id="fSrvMaxMem" min="0" placeholder="0 = 不限">
+          </div>
+          <div class="form-field">
+            <span class="form-field-label">进程树上限 (Win)</span>
+            <input type="number" id="fSrvMaxProcs" min="0" placeholder="0 = 不限">
+          </div>
+          <div class="form-field">
+            <span class="form-field-label">CPU 硬上限 % (Win)</span>
+            <input type="number" id="fSrvMaxCPU" min="0" max="100" placeholder="0 = 不限">
+          </div>
+        </div>
       </div>
 
       <div id="fHttpFields" style="display:none;flex-direction:column;gap:12px">
@@ -1119,11 +1204,53 @@
         </div>
       </div>
 
+      <div class="grid-2">
+        <div class="form-field">
+          <span class="form-field-label">只读缓存工具 (cacheTools，逗号分隔)</span>
+          <input type="text" id="fSrvCacheTools" class="mono" placeholder="例如 read_*, list_*">
+        </div>
+        <div class="form-field">
+          <span class="form-field-label">缓存 TTL (cacheTTL)</span>
+          <input type="text" id="fSrvCacheTTL" class="mono" placeholder="默认 30s">
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="form-field">
+          <span class="form-field-label">限流速率 次/分钟 (rateLimitPerMin)</span>
+          <input type="number" id="fSrvRateMin" min="0" placeholder="0 = 不限 (如 60)">
+        </div>
+        <div class="form-field">
+          <span class="form-field-label">突发桶容量 (rateLimitBurst)</span>
+          <input type="number" id="fSrvRateBurst" min="0" placeholder="0 = 自动">
+        </div>
+      </div>
+
+      <div class="grid-2">
+        <div class="form-field">
+          <span class="form-field-label">响应裁剪字段 (stripFields，逗号分隔)</span>
+          <input type="text" id="fSrvStripFields" class="mono" placeholder="例如 avatar_url, node_id">
+        </div>
+        <div class="form-field">
+          <span class="form-field-label">数组最大条目 (maxArrayItems)</span>
+          <input type="number" id="fSrvMaxArr" min="0" placeholder="0 = 不限 (如 20)">
+        </div>
+      </div>
+
+      <div class="form-field">
+        <span class="form-field-label">路径沙箱白名单 (allowedPaths，每行一个根目录，留空不限)</span>
+        <textarea id="fSrvAllowedPaths" class="mono" rows="2" placeholder="例如 ./workspace&#10;D:\projects\demo"></textarea>
+      </div>
+
       <div style="display:grid;grid-template-columns:repeat(2,minmax(0,1fr));gap:10px;padding:10px 12px;border:1px solid var(--border);border-radius:6px;background:var(--panel-subtle)">
         <label class="switch"><input type="checkbox" id="fKeepWarm"><span>常驻保活 (keepWarm)</span></label>
         <label class="switch"><input type="checkbox" id="fInheritEnv" checked><span>继承宿主环境 (inheritEnv)</span></label>
         <label class="switch"><input type="checkbox" id="fValidateArgs" checked><span>参数 Schema 校验</span></label>
         <label class="switch"><input type="checkbox" id="fRedactSecrets" checked><span>输出凭据脱敏</span></label>
+        <label class="switch"><input type="checkbox" id="fPinTools"><span>SHA-256 指纹锁 (pinTools)</span></label>
+        <label class="switch"><input type="checkbox" id="fBlockPoisoned"><span>拦截投毒工具 (blockPoisoned)</span></label>
+        <label class="switch"><input type="checkbox" id="fBlockSecretArgs"><span>拦截出站密钥 (blockSecretArgs)</span></label>
+        <label class="switch"><input type="checkbox" id="fBlockPrivateNet"><span>拦截私网 SSRF (blockPrivateNet)</span></label>
         <label class="switch"><input type="checkbox" id="fDisabled"><span>暂不启用 (disabled)</span></label>
       </div>
     </div>
@@ -1145,6 +1272,15 @@
           <button type="button" class="btn xs" id="btnAddDenyRule">添加</button>
         </div>
         <div class="chip-list" id="fDenyChips" style="margin-top:4px"></div>
+      </div>
+
+      <div class="form-field">
+        <span class="form-field-label">审批列表 (askTools，命中时挂起等待人工放行)</span>
+        <div style="display:flex;gap:6px">
+          <input type="text" id="fAskInput" class="mono" placeholder="例如 write_* 或 run_*" style="flex:1">
+          <button type="button" class="btn xs" id="btnAddAskRule">添加</button>
+        </div>
+        <div class="chip-list" id="fAskChips" style="margin-top:4px"></div>
       </div>
 
       <div class="form-field">
@@ -1287,6 +1423,8 @@
   let drawerOrigName = "";
   let drawerTransport = "stdio";
   let drawerDeleteArmed = false;
+  let stopAllArmed = false;
+  let stopAllTimer = null;
   let drawerEditDirty = false;
   let drawerExistingEnvKeys = [];
   let drawerDeletedEnvKeys = new Set();
@@ -1294,6 +1432,10 @@
   let drawerDeletedHeaderKeys = new Set();
   let drawerAllowTools = [];
   let drawerDenyTools = [];
+  let drawerAskTools = [];
+  let lastApprovalsSig = "";
+  const approvalDrafts = new Map();
+  let lastProfilesSig = "";
   let drawerCachedTools = [];
   let drawerReqSeq = 0;
   let policyReqSeq = 0;
@@ -1588,7 +1730,7 @@
   function renderState(st) {
     lastState = st;
     setOnline(true, streamConnected ? "实时在线" : "在线");
-    $("versionText").textContent = "v" + (st.version || "0.7.9");
+    $("versionText").textContent = "v" + (st.version || "1.2.0");
     $("uptimeText").textContent = fmtUptime(st.uptime_sec);
     $("configPathText").textContent = st.config_path || "in-memory";
     const writable = Boolean(st.config_writable);
@@ -1647,14 +1789,22 @@
     $("mTokensSub").textContent = `全量 ${(tok.full_catalog_tokens_est || 0).toLocaleString()} · 元工具 ${tok.meta_tools_tokens_est || 0} · 已加载 ${tok.loaded_schema_tokens_est || 0}`;
 
     const g = st.guard || {};
-    const gTotal = (g.validation_rejects || 0) + (g.loop_blocks || 0) + (g.secret_redactions || 0) + (g.output_spills || 0);
+    const gSecBlocks = (g.pin_blocks || 0) + (g.poison_blocks || 0) + (g.secret_arg_blocks || 0) + (g.approval_denies || 0) + (g.path_blocks || 0) + (g.rate_limit_blocks || 0);
+    const gTotal = (g.validation_rejects || 0) + (g.loop_blocks || 0) + (g.secret_redactions || 0) + (g.output_spills || 0) + gSecBlocks;
     $("mGuard").textContent = gTotal.toLocaleString();
-    $("mSpillBytes").textContent = `${((g.bytes_spilled || 0) / 1024).toFixed(1)} KB 溢写`;
-    $("mGuardSub").textContent = `校验 ${g.validation_rejects || 0} · 死循环 ${g.loop_blocks || 0} · 脱敏 ${g.secret_redactions || 0} · 溢写 ${g.output_spills || 0}`;
+    const trimKB = g.bytes_trimmed > 0 ? ` · 裁剪 ${(g.bytes_trimmed / 1024).toFixed(1)} KB` : "";
+    $("mSpillBytes").textContent = `${((g.bytes_spilled || 0) / 1024).toFixed(1)} KB 溢写${trimKB}`;
+    let guardSub = `校验 ${g.validation_rejects || 0} · 死循环 ${g.loop_blocks || 0} · 脱敏 ${g.secret_redactions || 0} · 溢写 ${g.output_spills || 0}`;
+    if (gSecBlocks > 0) guardSub += ` · 锁/毒/出站/审/沙箱/限流 ${g.pin_blocks || 0}/${g.poison_blocks || 0}/${g.secret_arg_blocks || 0}/${g.approval_denies || 0}/${g.path_blocks || 0}/${g.rate_limit_blocks || 0}`;
+    $("mGuardSub").textContent = guardSub;
 
+    const cSt = st.cache || {};
     $("mCalls").textContent = totalCalls.toLocaleString();
-    $("mCold").textContent = `冷启动 ${coldStarts}`;
-    $("mLifecycleSub").textContent = `回收 ${idleReaps} · LRU ${lruEvictions} · 崩溃 ${crashes}`;
+    $("mCold").textContent = cSt.hits > 0 ? `冷启动 ${coldStarts} · 缓存 ${cSt.hits}` : `冷启动 ${coldStarts}`;
+    let lifeSub = `回收 ${idleReaps} · LRU ${lruEvictions} · 崩溃 ${crashes}`;
+    if (cSt.hits > 0 || cSt.coalesced > 0) lifeSub += ` · 命中 ${cSt.hits || 0} / 合并 ${cSt.coalesced || 0}`;
+    $("mLifecycleSub").textContent = lifeSub;
+    renderApprovals(st.pending_approvals || []);
 
     const budgetParts = [];
     if (st.max_running_servers > 0) budgetParts.push(`LRU 上限 ${st.max_running_servers}`);
@@ -1669,6 +1819,10 @@
   }
 
   function refreshLiveTimestamps() {
+    for (const el of $("approvalList").querySelectorAll("[data-expires-at]")) {
+      const cd = fmtCountdown(el.dataset.expiresAt);
+      el.textContent = cd ? `剩余 ${cd}` : "即将超时";
+    }
     for (const el of $("serversBody").querySelectorAll("[data-ago-iso]")) {
       el.textContent = fmtAgo(el.dataset.agoIso);
     }
@@ -1680,6 +1834,178 @@
         el.textContent = "half_open";
         el.className = "tag warn";
       }
+    }
+  }
+
+  function renderApprovals(list) {
+    const bar = $("approvalBar");
+    const box = $("approvalList");
+    const activeIds = new Set(list.map((x) => x.id));
+    for (const k of approvalDrafts.keys()) {
+      if (!activeIds.has(k)) approvalDrafts.delete(k);
+    }
+    const sig = JSON.stringify(list);
+    if (sig === lastApprovalsSig) return;
+    lastApprovalsSig = sig;
+    if (!list.length) {
+      bar.style.display = "none";
+      box.textContent = "";
+      return;
+    }
+    bar.style.display = "flex";
+    $("approvalBarTitle").textContent = `待人工审批调用 (${list.length})`;
+    box.textContent = "";
+    for (const item of list) {
+      let draft = approvalDrafts.get(item.id);
+      if (!draft) {
+        let pretty = item.args_json || item.args_preview || "{}";
+        try { pretty = JSON.stringify(JSON.parse(pretty), null, 2); } catch (_) {}
+        draft = { expanded: false, text: pretty };
+        approvalDrafts.set(item.id, draft);
+      }
+
+      const row = document.createElement("div");
+      row.className = "approval-item";
+      row.style.flexDirection = "column";
+      row.style.alignItems = "stretch";
+
+      const head = document.createElement("div");
+      head.style.display = "flex";
+      head.style.alignItems = "center";
+      head.style.justifyContent = "space-between";
+      head.style.gap = "12px";
+      head.style.flexWrap = "wrap";
+
+      const meta = document.createElement("div");
+      meta.className = "approval-meta";
+      const title = document.createElement("div");
+      title.className = "mono";
+      title.style.fontWeight = "600";
+      title.style.fontSize = "12.5px";
+      title.textContent = `${item.server}.${item.tool}` + (item.profile ? ` [profile:${item.profile}]` : "");
+      if (item.tool_hash) {
+        title.appendChild(document.createTextNode(" "));
+        title.appendChild(makeTag(item.tool_hash, ""));
+      }
+      if (item.expires_at) {
+        const cd = fmtCountdown(item.expires_at);
+        const cdTag = makeTag(cd ? `剩余 ${cd}` : "即将超时", "warn");
+        cdTag.dataset.expiresAt = item.expires_at;
+        title.appendChild(document.createTextNode(" "));
+        title.appendChild(cdTag);
+      }
+      meta.appendChild(title);
+
+      const argsEl = document.createElement("div");
+      argsEl.className = "mono";
+      argsEl.style.fontSize = "11.5px";
+      argsEl.style.color = "var(--text-2)";
+      argsEl.style.wordBreak = "break-all";
+      argsEl.textContent = item.args_preview || "{}";
+      meta.appendChild(argsEl);
+
+      const editWrap = document.createElement("div");
+      editWrap.style.display = draft.expanded ? "flex" : "none";
+      editWrap.style.flexDirection = "column";
+      editWrap.style.gap = "4px";
+      editWrap.style.marginTop = "6px";
+
+      const editArea = document.createElement("textarea");
+      editArea.className = "mono";
+      editArea.rows = 4;
+      editArea.value = draft.text;
+      editArea.style.width = "100%";
+      editArea.style.fontSize = "12px";
+      editArea.addEventListener("input", () => { draft.text = editArea.value; });
+
+      const editHint = document.createElement("div");
+      editHint.style.fontSize = "11px";
+      editHint.style.color = "var(--text-3)";
+      editHint.textContent = "编辑后的 JSON 对象将重新经过 DLP 与 Schema 校验后再执行";
+      editWrap.append(editArea, editHint);
+
+      const ops = document.createElement("div");
+      ops.style.display = "flex";
+      ops.style.gap = "6px";
+
+      const btnEdit = document.createElement("button");
+      btnEdit.className = "btn xs";
+      btnEdit.textContent = draft.expanded ? "收起参数" : "编辑参数";
+      btnEdit.addEventListener("click", () => {
+        draft.expanded = !draft.expanded;
+        editWrap.style.display = draft.expanded ? "flex" : "none";
+        btnEdit.textContent = draft.expanded ? "收起参数" : "编辑参数";
+      });
+
+      const btnAllow = document.createElement("button");
+      btnAllow.className = "btn xs primary";
+      btnAllow.textContent = "批准执行";
+      btnAllow.addEventListener("click", async () => {
+        const body = { id: item.id, decision: "allow" };
+        if (draft.expanded) {
+          let parsed;
+          try {
+            parsed = JSON.parse(editArea.value.trim() || "{}");
+          } catch (err) {
+            showToast("参数 JSON 语法错误: " + err.message);
+            editArea.focus();
+            return;
+          }
+          if (!parsed || typeof parsed !== "object" || Array.isArray(parsed)) {
+            showToast("审批参数必须是 JSON 对象 ({...})");
+            editArea.focus();
+            return;
+          }
+          body.arguments = parsed;
+        }
+        btnAllow.disabled = true;
+        btnDeny.disabled = true;
+        btnEdit.disabled = true;
+        try {
+          await apiFetch("/api/approvals/decide", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify(body),
+          });
+          approvalDrafts.delete(item.id);
+          showToast(`已放行 ${item.server}.${item.tool}`);
+          if (!streamConnected) await refreshState();
+        } catch (e) {
+          btnAllow.disabled = false;
+          btnDeny.disabled = false;
+          btnEdit.disabled = false;
+          if (e.status !== 401) showToast("审批失败: " + e.message);
+        }
+      });
+
+      const btnDeny = document.createElement("button");
+      btnDeny.className = "btn xs danger";
+      btnDeny.textContent = "拒绝";
+      btnDeny.addEventListener("click", async () => {
+        btnAllow.disabled = true;
+        btnDeny.disabled = true;
+        btnEdit.disabled = true;
+        try {
+          await apiFetch("/api/approvals/decide", {
+            method: "POST",
+            headers: { "Content-Type": "application/json" },
+            body: JSON.stringify({ id: item.id, decision: "deny", reason: "rejected from Web Console" }),
+          });
+          approvalDrafts.delete(item.id);
+          showToast(`已拒绝 ${item.server}.${item.tool}`);
+          if (!streamConnected) await refreshState();
+        } catch (e) {
+          btnAllow.disabled = false;
+          btnDeny.disabled = false;
+          btnEdit.disabled = false;
+          if (e.status !== 401) showToast("操作失败: " + e.message);
+        }
+      });
+
+      ops.append(btnEdit, btnAllow, btnDeny);
+      head.append(meta, ops);
+      row.append(head, editWrap);
+      box.appendChild(row);
     }
   }
 
@@ -1798,6 +2124,10 @@
       const tdTools = document.createElement("td");
       tdTools.className = "num";
       tdTools.textContent = String(s.cached_tools || 0);
+      if (s.quarantined_tools > 0) {
+        tdTools.appendChild(document.createTextNode(" "));
+        tdTools.appendChild(makeTag(`隔离 ${s.quarantined_tools}`, "err"));
+      }
       tr.appendChild(tdTools);
 
       const tdOps = document.createElement("td");
@@ -1843,6 +2173,18 @@
       btnStop.textContent = cb !== "closed" ? "重置" : "停止";
       btnStop.disabled = isBusy || (s.state === "stopped" && cb === "closed");
       btnStop.addEventListener("click", () => doServerAction(s.name, "/api/servers/stop", { server: s.name }, `已停止 ${s.name}`));
+
+      if (s.quarantined_tools > 0) {
+        const btnPin = document.createElement("button");
+        btnPin.className = "btn xs primary";
+        btnPin.textContent = "信任重锁";
+        btnPin.title = `重新锁定 ${s.name} 的 ${s.quarantined_tools} 个漂移/未锁定工具`;
+        btnPin.disabled = isBusy;
+        btnPin.addEventListener("click", () => {
+          doServerAction(s.name, "/api/servers/pin", { server: s.name }, `已信任并重新锁定 ${s.name}`);
+        });
+        ops.appendChild(btnPin);
+      }
 
       ops.append(btnTest, btnLogs, btnSync, btnStop);
       tdOps.appendChild(ops);
@@ -2245,6 +2587,8 @@
     $("pgWorkspace").style.display = "none";
     $("pgToolTitle").textContent = "未选择工具";
     $("pgServerTag").style.display = "none";
+    $("pgToolMetaBar").style.display = "none";
+    $("pgToolMetaBar").textContent = "";
     $("btnFormatArgs").disabled = true;
     $("btnFillTemplate").disabled = true;
     $("btnRunTool").disabled = true;
@@ -2268,6 +2612,37 @@
     $("pgServerTag").textContent = t.server;
     $("pgServerTag").style.display = "inline-block";
     $("pgToolDesc").textContent = t.description || "无描述";
+    const metaBar = $("pgToolMetaBar");
+    metaBar.textContent = "";
+    const metaItems = [];
+    if (t.sha256) metaItems.push(makeTag(`sha256:${t.sha256.slice(0, 12)}`, ""));
+    if (t.pin_status) {
+      const pCls = t.quarantined ? "err" : (t.pin_status === "pinned" ? "ok" : "warn");
+      const pLbl = t.quarantined ? `已隔离 (${t.pin_status})` : t.pin_status;
+      metaItems.push(makeTag(pLbl, pCls));
+    }
+    if (t.annotations && typeof t.annotations === "object") {
+      if (t.annotations.readOnlyHint) metaItems.push(makeTag("readOnly", "ok"));
+      else if (t.annotations.destructiveHint) metaItems.push(makeTag("destructive", "warn"));
+    }
+    if (Array.isArray(t.warnings) && t.warnings.length) {
+      for (const w of t.warnings) metaItems.push(makeTag(`告警:${w}`, "err"));
+    }
+    if (t.quarantined) {
+      const repinBtn = document.createElement("button");
+      repinBtn.className = "btn xs primary";
+      repinBtn.textContent = "信任并重锁此服务";
+      repinBtn.addEventListener("click", () => {
+        doServerAction(t.server, "/api/servers/pin", { server: t.server }, `已信任并重新锁定 ${t.server}`);
+      });
+      metaItems.push(repinBtn);
+    }
+    if (metaItems.length) {
+      metaBar.style.display = "flex";
+      for (const el of metaItems) metaBar.appendChild(el);
+    } else {
+      metaBar.style.display = "none";
+    }
     $("btnFormatArgs").disabled = false;
     $("btnFillTemplate").disabled = false;
     if (!isSame || overrideArgsJSON !== null) $("btnRunTool").disabled = false;
@@ -2356,6 +2731,8 @@
       nm.className = "tool-row-name";
       nm.textContent = t.name;
       top.append(nm, makeTag(t.server, ""));
+      if (t.quarantined) top.appendChild(makeTag("隔离", "err"));
+      if (Array.isArray(t.warnings) && t.warnings.length) top.appendChild(makeTag("告警", "err"));
       row.appendChild(top);
       if (t.description) {
         const d = document.createElement("div");
@@ -2412,6 +2789,7 @@
     meta.push(!out.ok ? (out.status || "ERROR") : (isAppErr ? "TOOL ERROR" : "OK"));
     meta.push(out.duration_ms > 0 ? `${out.duration_ms}ms` : "<1ms");
     meta.push(fmtBytes(new Blob([bodyText]).size));
+    if (out.cached) meta.push("缓存命中");
     if (out.redactions > 0) meta.push(`脱敏 ${out.redactions}`);
     if (out.spilled) meta.push("已溢写");
     $("pgResultMeta").textContent = "响应 · " + meta.join(" · ");
@@ -2477,6 +2855,9 @@
       ["类型 / 状态", `${ev.kind} · ${ev.status}`],
       ["耗时", (ev.kind === "invoke" || ev.kind === "sync") ? (ev.duration_ms > 0 ? `${ev.duration_ms}ms` : "<1ms") : "-"],
     ];
+    if (ev.profile) pairs.push(["Profile", ev.profile]);
+    if (ev.tool_hash) pairs.push(["工具指纹", ev.tool_hash]);
+    if (ev.cached) pairs.push(["结果来源", "只读缓存命中"]);
     if (ev.redactions > 0) pairs.push(["凭据脱敏", `${ev.redactions} 处`]);
     if (ev.spilled) pairs.push(["大包溢写", ev.spill_path || "已落盘"]);
 
@@ -2538,7 +2919,7 @@
       if (eventFilter === "error" && ev.status !== "error") return false;
       if (eventFilter === "blocked" && (ev.status === "ok" || ev.status === "error")) return false;
       if (q) {
-        const hay = `${ev.kind || ""} ${ev.server || ""} ${ev.tool || ""} ${ev.status || ""} ${ev.args_preview || ""} ${ev.message || ""}`.toLowerCase();
+        const hay = `${ev.kind || ""} ${ev.server || ""} ${ev.tool || ""} ${ev.tool_hash || ""} ${ev.status || ""} ${ev.args_preview || ""} ${ev.message || ""}`.toLowerCase();
         if (!hay.includes(q)) return false;
       }
       return true;
@@ -2573,7 +2954,8 @@
       tr.appendChild(tdTime);
 
       const tdSt = document.createElement("td");
-      const cls = ev.status === "ok" ? "ok" : (ev.status === "error" ? "err" : "warn");
+      const isSecErr = ev.status === "error" || ev.status === "pin_blocked" || ev.status === "poison_blocked" || ev.status === "secret_arg_blocked" || ev.status === "approval_denied" || ev.status === "approval_timeout" || ev.status === "path_blocked" || ev.status === "rate_limited";
+      const cls = ev.status === "ok" ? "ok" : (isSecErr ? "err" : "warn");
       tdSt.appendChild(makeTag(ev.status, cls));
       tr.appendChild(tdSt);
 
@@ -2592,12 +2974,27 @@
       tr.appendChild(tdTarget);
 
       const tdGuard = document.createElement("td");
-      if (ev.redactions > 0) tdGuard.appendChild(makeTag(`脱敏 ${ev.redactions}`, "warn"));
-      if (ev.spilled) {
-        if (ev.redactions > 0) tdGuard.appendChild(document.createTextNode(" "));
-        tdGuard.appendChild(makeTag("溢写", ""));
+      let gHasTag = false;
+      if (ev.tool_hash) {
+        tdGuard.appendChild(makeTag(ev.tool_hash, ""));
+        gHasTag = true;
       }
-      if (!ev.redactions && !ev.spilled) tdGuard.textContent = "-";
+      if (ev.redactions > 0) {
+        if (gHasTag) tdGuard.appendChild(document.createTextNode(" "));
+        tdGuard.appendChild(makeTag(`脱敏 ${ev.redactions}`, "warn"));
+        gHasTag = true;
+      }
+      if (ev.cached) {
+        if (gHasTag) tdGuard.appendChild(document.createTextNode(" "));
+        tdGuard.appendChild(makeTag("缓存", "ok"));
+        gHasTag = true;
+      }
+      if (ev.spilled) {
+        if (gHasTag) tdGuard.appendChild(document.createTextNode(" "));
+        tdGuard.appendChild(makeTag("溢写", ""));
+        gHasTag = true;
+      }
+      if (!gHasTag) tdGuard.textContent = "-";
       tr.appendChild(tdGuard);
 
       const tdDur = document.createElement("td");
@@ -2822,8 +3219,10 @@
       nm.style.alignItems = "center";
       nm.style.gap = "6px";
       nm.textContent = t.name;
+      const needsAsk = !exactDeny && !wildcardDeny && !excludedByAllow && drawerAskTools.some((pat) => globMatch(pat, t.name));
       if (wildcardDeny) nm.appendChild(makeTag("通配禁用", "err"));
       else if (excludedByAllow) nm.appendChild(makeTag("未在 allow", "warn"));
+      else if (needsAsk) nm.appendChild(makeTag("需审批", "warn"));
       info.appendChild(nm);
       if (t.description) {
         const d = document.createElement("div");
@@ -2854,13 +3253,13 @@
   }
 
   function renderPolicyChips() {
-    for (const [boxId, arr] of [["fAllowChips", drawerAllowTools], ["fDenyChips", drawerDenyTools]]) {
+    for (const [boxId, arr] of [["fAllowChips", drawerAllowTools], ["fDenyChips", drawerDenyTools], ["fAskChips", drawerAskTools]]) {
       const box = $(boxId);
       box.textContent = "";
       if (!arr.length) {
         const span = document.createElement("span");
         span.className = "form-field-desc";
-        span.textContent = boxId === "fAllowChips" ? "未限制（放行全部未禁用工具）" : "无禁用规则";
+        span.textContent = boxId === "fAllowChips" ? "未限制（放行全部未禁用工具）" : (boxId === "fAskChips" ? "无审批规则（放行工具直接执行）" : "无禁用规则");
         box.appendChild(span);
         continue;
       }
@@ -2931,13 +3330,28 @@
       $("fSrvTags").value = "";
       $("fSrvIdle").value = "";
       $("fSrvConc").value = "";
+      $("fSrvCacheTools").value = "";
+      $("fSrvCacheTTL").value = "";
+      $("fSrvRateMin").value = "";
+      $("fSrvRateBurst").value = "";
+      $("fSrvStripFields").value = "";
+      $("fSrvMaxArr").value = "";
+      $("fSrvMaxMem").value = "";
+      $("fSrvMaxProcs").value = "";
+      $("fSrvMaxCPU").value = "";
+      $("fSrvAllowedPaths").value = "";
       $("fKeepWarm").checked = false;
       $("fInheritEnv").checked = true;
       $("fValidateArgs").checked = true;
       $("fRedactSecrets").checked = true;
+      $("fPinTools").checked = false;
+      $("fBlockPoisoned").checked = false;
+      $("fBlockSecretArgs").checked = false;
+      $("fBlockPrivateNet").checked = false;
       $("fDisabled").checked = false;
       drawerAllowTools = [];
       drawerDenyTools = [];
+      drawerAskTools = [];
       setDrawerTransport("stdio");
       setDrawerTab("edit");
       $("serverDrawer").classList.add("open");
@@ -2972,10 +3386,24 @@
       $("fSrvTags").value = (ed.tags || []).join(", ");
       $("fSrvIdle").value = ed.idle_timeout || "";
       $("fSrvConc").value = ed.max_concurrent > 0 ? String(ed.max_concurrent) : "";
+      $("fSrvCacheTools").value = (ed.cache_tools || []).join(", ");
+      $("fSrvCacheTTL").value = ed.cache_ttl || "";
+      $("fSrvRateMin").value = ed.rate_limit_per_min > 0 ? String(ed.rate_limit_per_min) : "";
+      $("fSrvRateBurst").value = ed.rate_limit_burst > 0 ? String(ed.rate_limit_burst) : "";
+      $("fSrvStripFields").value = (ed.strip_fields || []).join(", ");
+      $("fSrvMaxArr").value = ed.max_array_items > 0 ? String(ed.max_array_items) : "";
+      $("fSrvMaxMem").value = ed.max_memory_mb > 0 ? String(ed.max_memory_mb) : "";
+      $("fSrvMaxProcs").value = ed.max_processes > 0 ? String(ed.max_processes) : "";
+      $("fSrvMaxCPU").value = ed.max_cpu_percent > 0 ? String(ed.max_cpu_percent) : "";
+      $("fSrvAllowedPaths").value = (ed.allowed_paths || []).join("\n");
       $("fKeepWarm").checked = Boolean(ed.keep_warm);
       $("fInheritEnv").checked = Boolean(ed.inherit_env);
       $("fValidateArgs").checked = Boolean(ed.validate_args);
       $("fRedactSecrets").checked = Boolean(ed.redact_secrets);
+      $("fPinTools").checked = Boolean(ed.pin_tools);
+      $("fBlockPoisoned").checked = Boolean(ed.block_poisoned_tools);
+      $("fBlockSecretArgs").checked = Boolean(ed.block_secret_args);
+      $("fBlockPrivateNet").checked = Boolean(ed.block_private_net);
       $("fDisabled").checked = Boolean(ed.disabled);
 
       drawerExistingEnvKeys = ed.env_keys || [];
@@ -2985,6 +3413,7 @@
 
       drawerAllowTools = (ed.allow_tools || []).slice();
       drawerDenyTools = (ed.deny_tools || []).slice();
+      drawerAskTools = (ed.ask_tools || []).slice();
       renderPolicyChips();
 
       setDrawerTransport(ed.transport === "http" ? "http" : "stdio");
@@ -3014,6 +3443,7 @@
             server: drawerOrigName,
             allow_tools: drawerAllowTools,
             deny_tools: drawerDenyTools,
+            ask_tools: drawerAskTools,
           }),
         });
         showToast(`已保存 ${drawerOrigName} 工具策略（如新放行工具请点“同步”）`);
@@ -3031,6 +3461,14 @@
       const args = $("fSrvArgs").value.split("\n").map((x) => x.trim()).filter(Boolean);
       const tags = $("fSrvTags").value.split(",").map((x) => x.trim()).filter(Boolean);
       const conc = parseInt($("fSrvConc").value.trim() || "0", 10);
+      const rateMin = parseInt($("fSrvRateMin").value.trim() || "0", 10);
+      const rateBurst = parseInt($("fSrvRateBurst").value.trim() || "0", 10);
+      const maxArr = parseInt($("fSrvMaxArr").value.trim() || "0", 10);
+      const stripFields = $("fSrvStripFields").value.split(",").map((x) => x.trim()).filter(Boolean);
+      const maxMem = parseInt($("fSrvMaxMem").value.trim() || "0", 10);
+      const maxProcs = parseInt($("fSrvMaxProcs").value.trim() || "0", 10);
+      const maxCPU = parseInt($("fSrvMaxCPU").value.trim() || "0", 10);
+      const allowedPaths = $("fSrvAllowedPaths").value.split("\n").map((x) => x.trim()).filter(Boolean);
 
       const payload = {
         original_name: drawerMode === "edit" ? drawerOrigName : "",
@@ -3044,13 +3482,28 @@
         tags,
         allow_tools: drawerAllowTools,
         deny_tools: drawerDenyTools,
+        ask_tools: drawerAskTools,
+        cache_tools: $("fSrvCacheTools").value.split(",").map((x) => x.trim()).filter(Boolean),
+        cache_ttl: $("fSrvCacheTTL").value.trim(),
         idle_timeout: $("fSrvIdle").value.trim(),
         max_concurrent: Number.isNaN(conc) || conc < 0 ? 0 : conc,
+        rate_limit_per_min: Number.isNaN(rateMin) || rateMin < 0 ? 0 : rateMin,
+        rate_limit_burst: Number.isNaN(rateBurst) || rateBurst < 0 ? 0 : rateBurst,
+        max_memory_mb: drawerTransport === "stdio" && !Number.isNaN(maxMem) && maxMem > 0 ? maxMem : 0,
+        max_processes: drawerTransport === "stdio" && !Number.isNaN(maxProcs) && maxProcs > 0 ? maxProcs : 0,
+        max_cpu_percent: drawerTransport === "stdio" && !Number.isNaN(maxCPU) && maxCPU > 0 ? Math.min(100, maxCPU) : 0,
+        allowed_paths: allowedPaths,
+        strip_fields: stripFields,
+        max_array_items: Number.isNaN(maxArr) || maxArr < 0 ? 0 : maxArr,
         keep_warm: $("fKeepWarm").checked,
         disabled: $("fDisabled").checked,
         inherit_env: $("fInheritEnv").checked,
         validate_args: $("fValidateArgs").checked,
         redact_secrets: $("fRedactSecrets").checked,
+        pin_tools: $("fPinTools").checked,
+        block_poisoned_tools: $("fBlockPoisoned").checked,
+        block_secret_args: $("fBlockSecretArgs").checked,
+        block_private_net: $("fBlockPrivateNet").checked,
         env_patch: drawerTransport === "stdio" ? collectKVPatch($("fEnvList"), drawerDeletedEnvKeys) : {},
         header_patch: drawerTransport === "http" ? collectKVPatch($("fHeaderList"), drawerDeletedHeaderKeys) : {},
       };
@@ -3072,16 +3525,81 @@
   }
 
   // ==================== Multi-Client Connect Templates ====================
+  function syncConnectProfiles(profiles) {
+    const sel = $("connectProfileSelect");
+    const panel = $("profilesPanel");
+    const tbody = $("profilesBody");
+    const list = Array.isArray(profiles) ? profiles : [];
+    const sig = JSON.stringify(list);
+    if (sig === lastProfilesSig) return;
+    lastProfilesSig = sig;
+
+    if (!list.length) {
+      sel.style.display = "none";
+      sel.value = "";
+      panel.style.display = "none";
+      tbody.textContent = "";
+      return;
+    }
+
+    const prev = sel.value;
+    sel.style.display = "inline-block";
+    sel.textContent = "";
+    const defOpt = document.createElement("option");
+    defOpt.value = "";
+    defOpt.textContent = "默认全局视图 (/mcp)";
+    sel.appendChild(defOpt);
+    for (const p of list) {
+      const opt = document.createElement("option");
+      opt.value = p.name;
+      opt.textContent = `Profile: ${p.name}`;
+      sel.appendChild(opt);
+    }
+    sel.value = list.some((p) => p.name === prev) ? prev : "";
+
+    panel.style.display = "block";
+    tbody.textContent = "";
+    for (const p of list) {
+      const tr = document.createElement("tr");
+      const tdN = document.createElement("td");
+      tdN.className = "mono";
+      tdN.style.fontWeight = "600";
+      tdN.textContent = p.name;
+      const tdEp = document.createElement("td");
+      tdEp.className = "mono";
+      tdEp.textContent = `/mcp/${p.name}`;
+      const tdSrvs = document.createElement("td");
+      tdSrvs.className = "mono";
+      tdSrvs.textContent = (p.servers && p.servers.length) ? p.servers.join(", ") : "* (全部)";
+      const tdRules = document.createElement("td");
+      const rParts = [];
+      if (p.allow_count > 0) rParts.push(`allow:${p.allow_count}`);
+      if (p.deny_count > 0) rParts.push(`deny:${p.deny_count}`);
+      if (p.ask_count > 0) rParts.push(`ask:${p.ask_count}`);
+      tdRules.textContent = rParts.length ? rParts.join(" · ") : "-";
+      const tdDesc = document.createElement("td");
+      tdDesc.style.color = "var(--text-2)";
+      tdDesc.textContent = p.description || "-";
+      tr.append(tdN, tdEp, tdSrvs, tdRules, tdDesc);
+      tbody.appendChild(tr);
+    }
+  }
+
   function renderConnectSnippet(st) {
     const origin = window.location.origin;
     const httpEnabled = Boolean(st.mcp_http_enabled);
     const hasTok = Boolean(getToken());
     const cfgPath = st.config_path || "config.json";
     const quotedCfg = /\s/.test(cfgPath) ? JSON.stringify(cfgPath) : cfgPath;
+    const prof = $("connectProfileSelect").value || "";
+    const endpointPath = prof ? `/mcp/${prof}` : "/mcp";
+    const endpointURL = origin + endpointPath;
+    const srvKey = prof ? `mcplazy-${prof}` : "mcplazy";
 
+    const stdioArgs = prof ? ["-config", cfgPath, "-profile", prof] : ["-config", cfgPath];
     const bridgeEntry = httpEnabled
-      ? Object.assign({ command: "mcplazy", args: ["-connect", origin] }, hasTok ? { env: { MCPLAZY_AUTH_TOKEN: "<your-auth-token>" } } : {})
-      : { command: "mcplazy", args: ["-config", cfgPath] };
+      ? Object.assign({ command: "mcplazy", args: ["-connect", endpointURL] }, hasTok ? { env: { MCPLAZY_AUTH_TOKEN: "<your-auth-token>" } } : {})
+      : { command: "mcplazy", args: stdioArgs };
 
     let hint = "", fileTag = "", snippet = "";
     switch (activeConnectClient) {
@@ -3090,33 +3608,35 @@
           ? "Cursor 支持通过 stdio 桥接共享本守护进程池，多开窗口零重复拉进程。"
           : "Cursor 直接以 stdio 启动 mcplazy（如需多窗口共享池请改用 -serve 模式）。";
         fileTag = ".cursor/mcp.json";
-        snippet = JSON.stringify({ mcpServers: { mcplazy: bridgeEntry } }, null, 2);
+        snippet = JSON.stringify({ mcpServers: { [srvKey]: bridgeEntry } }, null, 2);
         break;
       case "claude_desktop":
         hint = "将下方片段合并到 Claude Desktop 配置文件中，重启 Claude Desktop 生效。";
         fileTag = "claude_desktop_config.json";
-        snippet = JSON.stringify({ mcpServers: { mcplazy: bridgeEntry } }, null, 2);
+        snippet = JSON.stringify({ mcpServers: { [srvKey]: bridgeEntry } }, null, 2);
         break;
       case "claude_code":
         hint = "在终端直接运行以下命令即可将 mcplazy 注册到 Claude Code：";
         fileTag = "CLI Command";
         if (httpEnabled) {
           snippet = hasTok
-            ? `claude mcp add --transport http mcplazy ${origin}/mcp --header "Authorization: Bearer <your-auth-token>"`
-            : `claude mcp add --transport http mcplazy ${origin}/mcp`;
+            ? `claude mcp add --transport http ${srvKey} ${endpointURL} --header "Authorization: Bearer <your-auth-token>"`
+            : `claude mcp add --transport http ${srvKey} ${endpointURL}`;
         } else {
-          snippet = `claude mcp add mcplazy -- mcplazy -config ${quotedCfg}`;
+          snippet = prof
+            ? `claude mcp add ${srvKey} -- mcplazy -config ${quotedCfg} -profile ${prof}`
+            : `claude mcp add ${srvKey} -- mcplazy -config ${quotedCfg}`;
         }
         break;
       case "vscode":
         hint = "VS Code MCP 配置使用顶层 servers 字段（支持 stdio 桥接或直接 HTTP）：";
         fileTag = ".vscode/mcp.json";
         if (httpEnabled) {
-          const httpObj = { type: "http", url: `${origin}/mcp` };
+          const httpObj = { type: "http", url: endpointURL };
           if (hasTok) httpObj.headers = { Authorization: "Bearer ${input:mcplazy-token}" };
-          snippet = JSON.stringify({ servers: { mcplazy: httpObj } }, null, 2);
+          snippet = JSON.stringify({ servers: { [srvKey]: httpObj } }, null, 2);
         } else {
-          snippet = JSON.stringify({ servers: { mcplazy: Object.assign({ type: "stdio" }, bridgeEntry) } }, null, 2);
+          snippet = JSON.stringify({ servers: { [srvKey]: Object.assign({ type: "stdio" }, bridgeEntry) } }, null, 2);
         }
         break;
       default:
@@ -3126,7 +3646,7 @@
         fileTag = httpEnabled ? "Streamable HTTP" : "Shell";
         if (httpEnabled) {
           const authFlag = hasTok ? ` -H "Authorization: Bearer <your-auth-token>"` : "";
-          snippet = `Endpoint: ${origin}/mcp\n\ncurl -X POST ${origin}/mcp \\\n  -H "Content-Type: application/json"${authFlag} \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2024-11-05"}}'`;
+          snippet = `Endpoint: ${endpointURL}\n\ncurl -X POST ${endpointURL} \\\n  -H "Content-Type: application/json"${authFlag} \\\n  -d '{"jsonrpc":"2.0","id":1,"method":"initialize","params":{"protocolVersion":"2025-11-25"}}'`;
         } else {
           snippet = `mcplazy -config ${quotedCfg} -serve 127.0.0.1:8787 -open`;
         }
@@ -3139,6 +3659,7 @@
   }
 
   function renderConnect(st) {
+    syncConnectProfiles(st.profiles || []);
     renderConnectSnippet(st);
 
     const servers = [].concat(st.servers || [], st.disabled_servers || []);
@@ -3187,6 +3708,9 @@
       const flags = [];
       if (s.validate_args) flags.push("schema");
       if (s.redact_secrets) flags.push("redact");
+      if (s.pin_tools) flags.push("pin");
+      if (s.ask_tools && s.ask_tools.length) flags.push(`ask:${s.ask_tools.length}`);
+      if (s.cache_tools && s.cache_tools.length) flags.push(`cache:${s.cache_tools.length}`);
       if (!s.inherit_env && s.transport !== "http") flags.push("env-isolated");
       if (s.allow_tools && s.allow_tools.length) flags.push(`allow:${s.allow_tools.length}`);
       if (s.deny_tools && s.deny_tools.length) flags.push(`deny:${s.deny_tools.length}`);
@@ -3290,7 +3814,29 @@
   // ==================== Event Bindings ====================
   $("btnSyncAll").addEventListener("click", () => doGlobalAction("/api/servers/sync", { server: "*" }, "已同步全部工具索引", $("btnSyncAll"), "同步中..."));
   $("btnReload").addEventListener("click", () => doGlobalAction("/api/reload", {}, "配置已热重载", $("btnReload"), "重载中..."));
-  $("btnStopAll").addEventListener("click", () => doGlobalAction("/api/servers/stop", { server: "*" }, "已停止全部服务", $("btnStopAll"), "停止中..."));
+  $("btnStopAll").addEventListener("click", () => {
+    const btn = $("btnStopAll");
+    if (btn.dataset.busy === "1") return;
+    if (!stopAllArmed) {
+      stopAllArmed = true;
+      btn.textContent = "再次点击确认停止";
+      showToast("再次点击“全部停止”将中断所有下游进程（4 秒后自动取消）");
+      if (stopAllTimer) clearTimeout(stopAllTimer);
+      stopAllTimer = setTimeout(() => {
+        stopAllArmed = false;
+        stopAllTimer = null;
+        if (btn.dataset.busy !== "1") btn.textContent = "全部停止";
+      }, 4000);
+      return;
+    }
+    stopAllArmed = false;
+    if (stopAllTimer) {
+      clearTimeout(stopAllTimer);
+      stopAllTimer = null;
+    }
+    btn.textContent = "全部停止";
+    doGlobalAction("/api/servers/stop", { server: "*" }, "已停止全部服务", btn, "停止中...");
+  });
 
   $("btnAddServer").addEventListener("click", () => openServerDrawer("add", "", "edit"));
   $("btnCloseSrvDrawer").addEventListener("click", closeServerDrawer);
@@ -3326,6 +3872,34 @@
   });
   $("fAllowInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("btnAddAllowRule").click(); } });
   $("fDenyInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("btnAddDenyRule").click(); } });
+  $("btnAddAskRule").addEventListener("click", () => {
+    const v = $("fAskInput").value.trim();
+    if (!v) return;
+    if (!drawerAskTools.includes(v)) drawerAskTools.push(v);
+    $("fAskInput").value = "";
+    renderPolicyChips();
+    renderPolicyToolsView();
+  });
+  $("fAskInput").addEventListener("keydown", (e) => { if (e.key === "Enter") { e.preventDefault(); $("btnAddAskRule").click(); } });
+  $("btnExportTypes").addEventListener("click", async () => {
+    try {
+      const srv = $("toolServerFilter").value;
+      const qs = srv ? "?" + new URLSearchParams({ server: srv }).toString() : "";
+      const headers = {};
+      const tok = getToken();
+      if (tok) headers["Authorization"] = "Bearer " + tok;
+      const res = await fetch("/api/tools/types" + qs, { headers });
+      if (res.status === 401) {
+        openAuthModal("导出类型需要有效 Bearer Token");
+        return;
+      }
+      if (!res.ok) throw new Error(`HTTP ${res.status}`);
+      const dts = await res.text();
+      await copyText(dts, "已复制 Code Mode .d.ts 类型定义到剪贴板");
+    } catch (e) {
+      showToast("导出类型失败: " + e.message);
+    }
+  });
   $("btnSaveSrvDrawer").addEventListener("click", saveServerDrawer);
   $("btnToggleServer").addEventListener("click", async () => {
     if (!drawerOrigName) return;
@@ -3492,6 +4066,7 @@
     if (lastState) renderConnectSnippet(lastState);
   });
   $("btnCopyConnectSnippet").addEventListener("click", () => copyText($("connectSnippetPre").textContent, "已复制接入配置"));
+  $("connectProfileSelect").addEventListener("change", () => { if (lastState) renderConnectSnippet(lastState); });
 
   // Activity filters
   $("eventFilterSeg").addEventListener("click", (e) => {

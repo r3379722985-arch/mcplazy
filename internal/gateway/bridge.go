@@ -182,6 +182,27 @@ func ServeBridge(ctx context.Context, in io.Reader, out io.Writer, opts BridgeOp
 			}
 			req.Header.Set("Content-Type", "application/json")
 			req.Header.Set("Accept", "application/json, text/event-stream")
+			if msg.Method != "" {
+				req.Header.Set("Mcp-Method", msg.Method)
+			}
+			if len(msg.Params) > 0 {
+				switch msg.Method {
+				case "tools/call", "prompts/get":
+					var np struct {
+						Name string `json:"name"`
+					}
+					if json.Unmarshal(msg.Params, &np) == nil && np.Name != "" && !strings.ContainsAny(np.Name, "\r\n") {
+						req.Header.Set("Mcp-Name", np.Name)
+					}
+				case "resources/read":
+					var up struct {
+						URI string `json:"uri"`
+					}
+					if json.Unmarshal(msg.Params, &up) == nil && up.URI != "" && !strings.ContainsAny(up.URI, "\r\n") {
+						req.Header.Set("Mcp-Name", up.URI)
+					}
+				}
+			}
 			if opts.AuthToken != "" {
 				req.Header.Set("Authorization", "Bearer "+opts.AuthToken)
 			}
@@ -197,10 +218,10 @@ func ServeBridge(ctx context.Context, in io.Reader, out io.Writer, opts BridgeOp
 
 			resp, dErr := httpClient.Do(req)
 			if dErr != nil {
-				if msg.IsNotification() || reqCtx.Err() != nil {
+				if msg.IsNotification() || msg.IsResponse() || reqCtx.Err() != nil {
 					return nil
 				}
-				return jsonrpc.NewErrorResponse(msg.ID, jsonrpc.CodeInternalError, "daemon request failed: "+dErr.Error())
+				return jsonrpc.NewErrorResponse(msg.ID, jsonrpc.CodeInternalError, "daemon request failed: "+sanitizeBridgeURLError(dErr).Error())
 			}
 
 			if sid := resp.Header.Get("Mcp-Session-Id"); sid != "" {
@@ -209,20 +230,29 @@ func ServeBridge(ctx context.Context, in io.Reader, out io.Writer, opts BridgeOp
 
 			// If daemon restarted and rejected our stale Mcp-Session-Id with 404 before execution,
 			// clear the stale session ID and seamlessly retry once.
+			// Distinguish MCP 2026-07-28 HTTP 404 + JSON-RPC -32601 (unimplemented method) from session expiry.
 			if resp.StatusCode == http.StatusNotFound && sentSID != "" {
-				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
+				errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
 				_ = resp.Body.Close()
+				var errRPC jsonrpc.Message
+				if json.Unmarshal(bytes.TrimSpace(errBody), &errRPC) == nil && errRPC.Error != nil && errRPC.Error.Code == jsonrpc.CodeMethodNotFound {
+					if msg.IsNotification() || msg.IsResponse() {
+						return nil
+					}
+					errRPC.ID = msg.ID
+					return &errRPC
+				}
 				clearSID()
 				if attempt == 0 {
 					continue
 				}
-				if msg.IsNotification() {
+				if msg.IsNotification() || msg.IsResponse() {
 					return nil
 				}
 				return jsonrpc.NewErrorResponse(msg.ID, jsonrpc.CodeInternalError, "daemon HTTP 404: session expired")
 			}
 
-			if msg.IsNotification() {
+			if msg.IsNotification() || msg.IsResponse() {
 				_, _ = io.Copy(io.Discard, io.LimitReader(resp.Body, 4096))
 				_ = resp.Body.Close()
 				return nil
@@ -440,4 +470,14 @@ func strictBridgeRedirect(req *http.Request, via []*http.Request) error {
 		return fmt.Errorf("refusing cross-host bridge redirect from %s:%s to %s:%s", oHost, oPort, nHost, nPort)
 	}
 	return nil
+}
+
+func sanitizeBridgeURLError(err error) error {
+	var ue *url.Error
+	if errors.As(err, &ue) && ue != nil && ue.URL != "" {
+		cp := *ue
+		cp.URL = sanitizeTargetURL(ue.URL)
+		return &cp
+	}
+	return err
 }

@@ -52,7 +52,7 @@ func TestHelperProcess(t *testing.T) {
 			resp, _ := jsonrpc.NewResponse(msg.ID, map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "mock-mcp", "version": "0.7.9"},
+				"serverInfo":      map[string]any{"name": "mock-mcp", "version": "1.2.0"},
 			})
 			_ = writer.WriteMessage(resp)
 
@@ -244,15 +244,30 @@ func TestPoolLRUEvictionKeepWarmAndConcurrencyLimit(t *testing.T) {
 		}
 	}
 
-	// Wait past idleTimeout: "b" should be reaped, while "warm" remains running!
-	time.Sleep(250 * time.Millisecond)
-	for _, st := range p.Stats() {
-		if st.Name == "warm" && st.State != StateRunning {
-			t.Fatalf("expected keepWarm server exempt from idle reaper, got %+v", st)
+	// Wait for the idle reaper: "b" should be reaped, while "warm" remains running!
+	// Poll until the reaper finishes (it may legitimately sit in StateStopping for a
+	// while on loaded CI runners); a fixed sleep made this assertion flaky there.
+	deadline := time.Now().Add(5 * time.Second)
+	for {
+		var bState, warmState ServerState
+		for _, st := range p.Stats() {
+			switch st.Name {
+			case "warm":
+				warmState = st.State
+			case "b":
+				bState = st.State
+			}
 		}
-		if st.Name == "b" && st.State != StateStopped {
-			t.Fatalf("expected non-keepWarm server b reaped, got %+v", st)
+		if warmState != StateRunning {
+			t.Fatalf("expected keepWarm server exempt from idle reaper, got %+v", p.Stats())
 		}
+		if bState == StateStopped {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("expected non-keepWarm server b reaped within 5s, got %+v", p.Stats())
+		}
+		time.Sleep(20 * time.Millisecond)
 	}
 
 	// Verify MaxConcurrent=1 serializes concurrent calls on "b" without failing.

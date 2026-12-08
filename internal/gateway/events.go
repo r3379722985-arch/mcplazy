@@ -12,12 +12,15 @@ const defaultEventCapacity = 128
 type Event struct {
 	ID            uint64    `json:"id"`
 	Time          time.Time `json:"time"`
-	Kind          string    `json:"kind"` // invoke, reload, stop, sync, config
+	Kind          string    `json:"kind"` // invoke, approval, reload, stop, sync, config
+	Profile       string    `json:"profile,omitempty"`
 	Server        string    `json:"server,omitempty"`
 	Tool          string    `json:"tool,omitempty"`
+	ToolHash      string    `json:"tool_hash,omitempty"`
 	Status        string    `json:"status"` // ok, error, policy_blocked, validation_rejected, loop_blocked
 	DurationMs    int64     `json:"duration_ms"`
 	Redactions    int       `json:"redactions,omitempty"`
+	Cached        bool      `json:"cached,omitempty"`
 	Spilled       bool      `json:"spilled,omitempty"`
 	SpillPath     string    `json:"spill_path,omitempty"`
 	ArgsPreview   string    `json:"args_preview,omitempty"`
@@ -35,6 +38,7 @@ type eventLog struct {
 	head     int
 	count    int
 	onChange func()
+	onRecord func(Event)
 }
 
 func newEventLog(capacity int, onChange func()) *eventLog {
@@ -46,6 +50,12 @@ func newEventLog(capacity int, onChange func()) *eventLog {
 		items:    make([]Event, capacity),
 		onChange: onChange,
 	}
+}
+
+func (l *eventLog) SetOnRecord(fn func(Event)) {
+	l.mu.Lock()
+	l.onRecord = fn
+	l.mu.Unlock()
 }
 
 func (l *eventLog) Record(ev Event) {
@@ -69,8 +79,12 @@ func (l *eventLog) Record(ev Event) {
 		l.count++
 	}
 	cb := l.onChange
+	rec := l.onRecord
 	l.mu.Unlock()
 
+	if rec != nil {
+		rec(ev)
+	}
 	if cb != nil {
 		cb()
 	}

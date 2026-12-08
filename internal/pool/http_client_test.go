@@ -4,9 +4,11 @@ import (
 	"bytes"
 	"context"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"net/netip"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -52,7 +54,7 @@ func TestPoolRemoteHTTPClientJSONAndSSE(t *testing.T) {
 			resp, _ := jsonrpc.NewResponse(msg.ID, map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "remote-mock", "version": "0.7.9"},
+				"serverInfo":      map[string]any{"name": "remote-mock", "version": "1.2.0"},
 			})
 			_ = json.NewEncoder(w).Encode(resp)
 
@@ -135,7 +137,7 @@ func TestPoolRemoteServerDoesNotConsumeLocalMaxRunningBudget(t *testing.T) {
 			resp, _ := jsonrpc.NewResponse(msg.ID, map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "remote-budget", "version": "0.7.9"},
+				"serverInfo":      map[string]any{"name": "remote-budget", "version": "1.2.0"},
 			})
 			_ = json.NewEncoder(w).Encode(resp)
 			return
@@ -219,7 +221,7 @@ func TestHTTPClientProtocolVersionHeaderAndTransparentSessionRecovery(t *testing
 			resp, _ := jsonrpc.NewResponse(msg.ID, map[string]any{
 				"protocolVersion": "2025-06-18",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "strict-remote", "version": "0.7.9"},
+				"serverInfo":      map[string]any{"name": "strict-remote", "version": "1.2.0"},
 			})
 			_ = json.NewEncoder(w).Encode(resp)
 			return
@@ -316,7 +318,7 @@ func TestHTTPClientBlocksCrossHostRedirectAndAllowsSameHostRedirect(t *testing.T
 		resp, _ := jsonrpc.NewResponse(msg.ID, map[string]any{
 			"protocolVersion": "2025-06-18",
 			"capabilities":    map[string]any{"tools": map[string]any{}},
-			"serverInfo":      map[string]any{"name": "same-host", "version": "0.7.9"},
+			"serverInfo":      map[string]any{"name": "same-host", "version": "1.2.0"},
 		})
 		_ = json.NewEncoder(w).Encode(resp)
 	}))
@@ -345,5 +347,125 @@ func TestStrictRemoteRedirectAllowsHTTPToHTTPSUpgradeAndBlocksDowngrade(t *testi
 	diffPort, _ := http.NewRequest(http.MethodPost, "https://mcp.example.com:8443/mcp", nil)
 	if err := strictRemoteRedirect(diffPort, []*http.Request{origHTTP}); err == nil {
 		t.Fatalf("expected non-standard cross-port redirect to be rejected")
+	}
+}
+
+func TestNetGuardBlocksPrivateLoopbackMetadataAndMappedIPv6(t *testing.T) {
+	blocked := []string{
+		"127.0.0.1",
+		"::1",
+		"10.0.0.1",
+		"172.16.5.4",
+		"192.168.1.10",
+		"169.254.169.254",
+		"100.64.0.1",
+		"::ffff:127.0.0.1",
+		"::ffff:169.254.169.254",
+		"64:ff9b::127.0.0.1",
+		"fe80::1",
+		"0.0.0.0",
+	}
+	for _, s := range blocked {
+		ip, err := netip.ParseAddr(s)
+		if err != nil {
+			t.Fatalf("parse %q: %v", s, err)
+		}
+		if !isBlockedPrivateAddr(ip) {
+			t.Fatalf("expected %s to be blocked by SSRF guard", s)
+		}
+	}
+	for _, pub := range []string{"8.8.8.8", "1.1.1.1", "2606:4700:4700::1111"} {
+		ip := netip.MustParseAddr(pub)
+		if isBlockedPrivateAddr(ip) {
+			t.Fatalf("expected public IP %s to be allowed", pub)
+		}
+	}
+
+	// Verify StartHTTPClient with BlockPrivateNet=true blocks connecting to local httptest server on 127.0.0.1.
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		w.WriteHeader(http.StatusOK)
+	}))
+	defer srv.Close()
+
+	blockTrue := true
+	sc := config.ServerConfig{
+		URL:             srv.URL,
+		BlockPrivateNet: &blockTrue,
+		StartupTimeout:  config.Duration{Duration: 2 * time.Second},
+	}
+	if _, err := StartHTTPClient(context.Background(), "ssrf-test", sc, nil); err == nil || !strings.Contains(err.Error(), "ssrf guard") {
+		t.Fatalf("expected ssrf guard error for loopback server when BlockPrivateNet=true, got %v", err)
+	}
+}
+
+func TestHTTPClient404MethodNotFoundVs5xxCircuitError(t *testing.T) {
+	srv := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		var msg jsonrpc.Message
+		if err := json.NewDecoder(r.Body).Decode(&msg); err != nil {
+			http.Error(w, "bad json", http.StatusBadRequest)
+			return
+		}
+		if msg.IsNotification() {
+			w.WriteHeader(http.StatusAccepted)
+			return
+		}
+		switch msg.Method {
+		case "initialize":
+			w.Header().Set("Content-Type", "application/json")
+			w.Header().Set("Mcp-Session-Id", "sess-healthy")
+			resp, _ := jsonrpc.NewResponse(msg.ID, map[string]any{
+				"protocolVersion": "2025-11-25",
+				"capabilities":    map[string]any{"tools": map[string]any{}},
+				"serverInfo":      map[string]any{"name": "stateless-mock", "version": "1.2.0"},
+			})
+			_ = json.NewEncoder(w).Encode(resp)
+		case "resources/list":
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusNotFound)
+			_ = json.NewEncoder(w).Encode(jsonrpc.NewErrorResponse(msg.ID, jsonrpc.CodeMethodNotFound, "resources/list not implemented"))
+		case "resources/read":
+			if got := r.Header.Get("Mcp-Name"); got != "file:///a.txt" {
+				http.Error(w, "missing Mcp-Name uri header", http.StatusBadRequest)
+				return
+			}
+			w.Header().Set("Content-Type", "application/json")
+			resp, _ := jsonrpc.NewResponse(msg.ID, map[string]any{"contents": []any{}})
+			_ = json.NewEncoder(w).Encode(resp)
+		case "boom":
+			// HTTP 500 with JSON-RPC error MUST still be treated as infra error (not *jsonrpc.Error) so breaker trips.
+			w.Header().Set("Content-Type", "application/json")
+			w.WriteHeader(http.StatusInternalServerError)
+			_ = json.NewEncoder(w).Encode(jsonrpc.NewErrorResponse(msg.ID, jsonrpc.CodeInternalError, "backend crashed"))
+		}
+	}))
+	defer srv.Close()
+
+	sc := config.ServerConfig{
+		URL:            srv.URL,
+		StartupTimeout: config.Duration{Duration: 3 * time.Second},
+	}
+	client, err := StartHTTPClient(context.Background(), "remote-2026", sc, nil)
+	if err != nil {
+		t.Fatalf("StartHTTPClient: %v", err)
+	}
+	defer client.Close()
+
+	_, err = client.Call(context.Background(), "resources/list", map[string]any{})
+	var rpcErr *jsonrpc.Error
+	if err == nil || !errors.As(err, &rpcErr) || rpcErr.Code != jsonrpc.CodeMethodNotFound {
+		t.Fatalf("expected *jsonrpc.Error(-32601) on HTTP 404 MethodNotFound, got %v", err)
+	}
+	if !client.Alive() {
+		t.Fatalf("client must remain Alive after HTTP 404 -32601")
+	}
+
+	if _, err := client.Call(context.Background(), "resources/read", map[string]any{"uri": "file:///a.txt"}); err != nil {
+		t.Fatalf("resources/read with Mcp-Name header failed: %v", err)
+	}
+
+	_, err500 := client.Call(context.Background(), "boom", map[string]any{})
+	var rpcErr500 *jsonrpc.Error
+	if err500 == nil || errors.As(err500, &rpcErr500) {
+		t.Fatalf("expected HTTP 500 to return infra error (not *jsonrpc.Error), got %v", err500)
 	}
 }

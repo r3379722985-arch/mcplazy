@@ -311,3 +311,163 @@ func TestLoadRawSaveAtomicPreservesEnvPlaceholdersAndImportFormats(t *testing.T)
 	}
 }
 
+func TestConfigResourceQuotasValidationAndLaunchSpec(t *testing.T) {
+	a := ServerConfig{Command: "node", MaxMemoryMB: 256, MaxProcesses: 8}
+	b := ServerConfig{Command: "node", MaxMemoryMB: 512, MaxProcesses: 8}
+	if a.SameLaunchSpec(b) {
+		t.Fatalf("expected MaxMemoryMB change to invalidate SameLaunchSpec")
+	}
+	bad := &Config{
+		Servers: map[string]ServerConfig{
+			"demo": {Command: "node", MaxMemoryMB: -1},
+		},
+	}
+	if err := bad.Validate(); err == nil {
+		t.Fatalf("expected negative maxMemoryMB to fail validation")
+	}
+	badCPU := &Config{
+		Servers: map[string]ServerConfig{
+			"demo": {Command: "node", MaxCPUPercent: 101},
+		},
+	}
+	if err := badCPU.Validate(); err == nil {
+		t.Fatalf("expected maxCPUPercent > 100 to fail validation")
+	}
+}
+
+func TestParseImportJSONPreservesSecurityAndQuotaFields(t *testing.T) {
+	raw := []byte(`{
+		"mcpServers": {
+			"strict": {
+				"command": "node",
+				"args": ["srv.js"],
+				"pinTools": true,
+				"blockPoisonedTools": true,
+				"blockSecretArgs": true,
+				"maxMemoryMB": 256,
+				"maxProcesses": 8
+			}
+		}
+	}`)
+	parsed, err := ParseImportJSON(raw)
+	if err != nil {
+		t.Fatalf("ParseImportJSON: %v", err)
+	}
+	sc, ok := parsed["strict"]
+	if !ok {
+		t.Fatalf("missing strict server")
+	}
+	if !sc.PinToolsEnabled() || !sc.BlockPoisonedToolsEnabled() || !sc.BlockSecretArgsEnabled() || sc.MaxMemoryMB != 256 || sc.MaxProcesses != 8 {
+		t.Fatalf("expected security & quota fields preserved on import, got %+v", sc)
+	}
+}
+
+func TestConfigV100AskToolsCacheToolsAndProfiles(t *testing.T) {
+	sc := ServerConfig{
+		Command:    "node",
+		AllowTools: []string{"*"},
+		DenyTools:  []string{"drop_*"},
+		AskTools:   []string{"delete_*"},
+		CacheTools: []string{"read_*", "list_*"},
+	}
+	if sc.IsToolAllowed("drop_db") {
+		t.Fatalf("denyTools must take precedence")
+	}
+	if !sc.RequiresApproval("delete_file") || sc.RequiresApproval("read_file") {
+		t.Fatalf("unexpected RequiresApproval behavior")
+	}
+	if !sc.IsToolCacheable("read_file") || sc.IsToolCacheable("delete_file") {
+		t.Fatalf("unexpected IsToolCacheable behavior")
+	}
+
+	prof := ProfileConfig{
+		Servers:    []string{"fs"},
+		AllowTools: []string{"read_*"},
+		DenyTools:  []string{"read_secret"},
+		AskTools:   []string{"read_env"},
+	}
+	if !prof.AllowsServer("fs") || prof.AllowsServer("github") {
+		t.Fatalf("unexpected profile server scoping")
+	}
+	if !prof.IsToolAllowed("read_file") || prof.IsToolAllowed("read_secret") || prof.IsToolAllowed("write_file") {
+		t.Fatalf("unexpected profile tool scoping")
+	}
+	if !prof.RequiresApproval("read_env") {
+		t.Fatalf("expected profile askTools match")
+	}
+
+	bad := &Config{
+		Servers:  map[string]ServerConfig{"fs": {Command: "node", AskTools: []string{"["}}},
+		Profiles: map[string]ProfileConfig{"ok": {Servers: []string{"fs"}}},
+	}
+	if err := bad.Validate(); err == nil {
+		t.Fatalf("expected invalid askTools glob to fail validation")
+	}
+}
+
+func TestLoadUnknownKeyTypoSuggestionsBOMAndWriteStarterConfig(t *testing.T) {
+	dir := t.TempDir()
+
+	// 1. UTF-8 BOM + $schema / _comment metadata keys must load cleanly.
+	bomPath := filepath.Join(dir, "bom.json")
+	bomBody := "\xEF\xBB\xBF" + `{
+		"$schema": "https://example.com/mcplazy.schema.json",
+		"_comment": "notepad UTF-8 BOM test",
+		"mcpServers": {
+			"demo": {
+				"_note": "ok",
+				"command": "echo"
+			}
+		}
+	}`
+	if err := os.WriteFile(bomPath, []byte(bomBody), 0o644); err != nil {
+		t.Fatalf("write bom config: %v", err)
+	}
+	if _, err := Load(bomPath); err != nil {
+		t.Fatalf("expected UTF-8 BOM + metadata keys to load cleanly, got %v", err)
+	}
+
+	// 2. Misspelled server key pinTool -> suggests pinTools.
+	typoSrv := filepath.Join(dir, "typo_srv.json")
+	_ = os.WriteFile(typoSrv, []byte(`{"mcpServers":{"demo":{"command":"echo","pinTool":true}}}`), 0o644)
+	if _, err := Load(typoSrv); err == nil || !strings.Contains(err.Error(), `did you mean "pinTools"`) {
+		t.Fatalf("expected pinTool typo suggestion, got %v", err)
+	}
+
+	// 3. Cross-client top-level key "servers" -> suggests "mcpServers".
+	typoTop := filepath.Join(dir, "typo_top.json")
+	_ = os.WriteFile(typoTop, []byte(`{"servers":{"demo":{"command":"echo"}}}`), 0o644)
+	if _, err := Load(typoTop); err == nil || !strings.Contains(err.Error(), `did you mean "mcpServers"`) {
+		t.Fatalf("expected servers -> mcpServers suggestion, got %v", err)
+	}
+
+	// 4. Misspelled profile key "allowTool" -> suggests "allowTools".
+	typoProf := filepath.Join(dir, "typo_prof.json")
+	_ = os.WriteFile(typoProf, []byte(`{"profiles":{"ro":{"allowTool":["read_*"]}},"mcpServers":{"demo":{"command":"echo"}}}`), 0o644)
+	if _, err := Load(typoProf); err == nil || !strings.Contains(err.Error(), `did you mean "allowTools"`) {
+		t.Fatalf("expected allowTool -> allowTools suggestion, got %v", err)
+	}
+
+	// 5. WriteStarterConfig creates a valid config that loads cleanly, and refuses to overwrite.
+	starterPath := filepath.Join(dir, "starter", "config.json")
+	if err := WriteStarterConfig(starterPath); err != nil {
+		t.Fatalf("WriteStarterConfig: %v", err)
+	}
+	if _, err := Load(starterPath); err != nil {
+		t.Fatalf("starter config failed Load(): %v", err)
+	}
+	if err := WriteStarterConfig(starterPath); err == nil || !strings.Contains(err.Error(), "already exists") {
+		t.Fatalf("expected WriteStarterConfig to refuse overwriting existing file, got %v", err)
+	}
+
+	// 6. Common alias hint ("cmd" -> "command") & UTF-8 BOM in ParseImportJSON.
+	typoCmd := filepath.Join(dir, "typo_cmd.json")
+	_ = os.WriteFile(typoCmd, []byte(`{"mcpServers":{"demo":{"cmd":"echo"}}}`), 0o644)
+	if _, err := Load(typoCmd); err == nil || !strings.Contains(err.Error(), `did you mean "command"`) {
+		t.Fatalf("expected cmd -> command suggestion, got %v", err)
+	}
+	bomImp, err := ParseImportJSON([]byte("\xEF\xBB\xBF" + `{"mcpServers":{"bom_srv":{"command":"echo"}}}`))
+	if err != nil || bomImp["bom_srv"].Command != "echo" {
+		t.Fatalf("expected ParseImportJSON to accept UTF-8 BOM, got %+v err=%v", bomImp, err)
+	}
+}

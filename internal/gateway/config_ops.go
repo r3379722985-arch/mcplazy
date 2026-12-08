@@ -24,13 +24,28 @@ type EditableServerConfig struct {
 	Tags          []string `json:"tags,omitempty"`
 	AllowTools    []string `json:"allow_tools,omitempty"`
 	DenyTools     []string `json:"deny_tools,omitempty"`
+	AskTools      []string `json:"ask_tools,omitempty"`
+	CacheTools    []string `json:"cache_tools,omitempty"`
+	CacheTTL      string   `json:"cache_ttl,omitempty"`
 	IdleTimeout   string   `json:"idle_timeout,omitempty"`
-	MaxConcurrent int      `json:"max_concurrent,omitempty"`
+	MaxConcurrent   int      `json:"max_concurrent,omitempty"`
+	RateLimitPerMin int      `json:"rate_limit_per_min,omitempty"`
+	RateLimitBurst  int      `json:"rate_limit_burst,omitempty"`
 	KeepWarm      bool     `json:"keep_warm"`
 	Disabled      bool     `json:"disabled"`
 	ValidateArgs  bool     `json:"validate_args"`
-	RedactSecrets bool     `json:"redact_secrets"`
-	InheritEnv    bool     `json:"inherit_env"`
+	RedactSecrets      bool     `json:"redact_secrets"`
+	PinTools           bool     `json:"pin_tools"`
+	BlockPoisonedTools bool     `json:"block_poisoned_tools"`
+	BlockSecretArgs    bool     `json:"block_secret_args"`
+	BlockPrivateNet    bool     `json:"block_private_net"`
+	AllowedPaths       []string `json:"allowed_paths,omitempty"`
+	StripFields        []string `json:"strip_fields,omitempty"`
+	MaxArrayItems      int      `json:"max_array_items,omitempty"`
+	MaxMemoryMB        int      `json:"max_memory_mb,omitempty"`
+	MaxProcesses       int      `json:"max_processes,omitempty"`
+	MaxCPUPercent      int      `json:"max_cpu_percent,omitempty"`
+	InheritEnv         bool     `json:"inherit_env"`
 	EnvKeys       []string `json:"env_keys,omitempty"`
 	HeaderKeys    []string `json:"header_keys,omitempty"`
 }
@@ -48,13 +63,28 @@ type UpsertServerRequest struct {
 	Tags          []string           `json:"tags,omitempty"`
 	AllowTools    []string           `json:"allow_tools,omitempty"`
 	DenyTools     []string           `json:"deny_tools,omitempty"`
+	AskTools      []string           `json:"ask_tools,omitempty"`
+	CacheTools    []string           `json:"cache_tools,omitempty"`
+	CacheTTL      string             `json:"cache_ttl,omitempty"`
 	IdleTimeout   string             `json:"idle_timeout,omitempty"`
-	MaxConcurrent int                `json:"max_concurrent,omitempty"`
+	MaxConcurrent   int                `json:"max_concurrent,omitempty"`
+	RateLimitPerMin *int               `json:"rate_limit_per_min,omitempty"`
+	RateLimitBurst  *int               `json:"rate_limit_burst,omitempty"`
 	KeepWarm      bool               `json:"keep_warm"`
 	Disabled      bool               `json:"disabled"`
 	ValidateArgs  *bool              `json:"validate_args,omitempty"`
-	RedactSecrets *bool              `json:"redact_secrets,omitempty"`
-	InheritEnv    *bool              `json:"inherit_env,omitempty"`
+	RedactSecrets      *bool              `json:"redact_secrets,omitempty"`
+	PinTools           *bool              `json:"pin_tools,omitempty"`
+	BlockPoisonedTools *bool              `json:"block_poisoned_tools,omitempty"`
+	BlockSecretArgs    *bool              `json:"block_secret_args,omitempty"`
+	BlockPrivateNet    *bool              `json:"block_private_net,omitempty"`
+	AllowedPaths       []string           `json:"allowed_paths,omitempty"`
+	StripFields        []string           `json:"strip_fields,omitempty"`
+	MaxArrayItems      *int               `json:"max_array_items,omitempty"`
+	MaxMemoryMB        *int               `json:"max_memory_mb,omitempty"`
+	MaxProcesses       *int               `json:"max_processes,omitempty"`
+	MaxCPUPercent      *int               `json:"max_cpu_percent,omitempty"`
+	InheritEnv         *bool              `json:"inherit_env,omitempty"`
 	EnvPatch      map[string]*string `json:"env_patch,omitempty"`    // nil value deletes key; non-nil sets/updates; omitted preserves existing
 	HeaderPatch   map[string]*string `json:"header_patch,omitempty"` // same secret-preserving semantics
 }
@@ -72,7 +102,7 @@ func (g *Gateway) GetEditableServerConfig(name string) (EditableServerConfig, er
 
 	cfgPath := g.configPathSnapshot()
 	var sc config.ServerConfig
-	var globalValidate, globalRedact *bool
+	var globalValidate, globalRedact, globalPin, globalPoison, globalSecretArgs, globalPrivateNet *bool
 	var found bool
 	if cfgPath != "" {
 		raw, err := config.LoadRaw(cfgPath)
@@ -81,12 +111,20 @@ func (g *Gateway) GetEditableServerConfig(name string) (EditableServerConfig, er
 		}
 		globalValidate = raw.ValidateArgs
 		globalRedact = raw.RedactSecrets
+		globalPin = raw.PinTools
+		globalPoison = raw.BlockPoisonedTools
+		globalSecretArgs = raw.BlockSecretArgs
+		globalPrivateNet = raw.BlockPrivateNet
 		sc, found = raw.Servers[name]
 	} else {
 		g.cfgMu.RLock()
 		if g.cfg != nil {
 			globalValidate = g.cfg.ValidateArgs
 			globalRedact = g.cfg.RedactSecrets
+			globalPin = g.cfg.PinTools
+			globalPoison = g.cfg.BlockPoisonedTools
+			globalSecretArgs = g.cfg.BlockSecretArgs
+			globalPrivateNet = g.cfg.BlockPrivateNet
 			sc, found = g.cfg.Servers[name]
 		}
 		g.cfgMu.RUnlock()
@@ -103,10 +141,30 @@ func (g *Gateway) GetEditableServerConfig(name string) (EditableServerConfig, er
 	if sc.RedactSecrets == nil && globalRedact != nil {
 		redactSecrets = *globalRedact
 	}
+	pinTools := sc.PinToolsEnabled()
+	if sc.PinTools == nil && globalPin != nil {
+		pinTools = *globalPin
+	}
+	blockPoisonedTools := sc.BlockPoisonedToolsEnabled()
+	if sc.BlockPoisonedTools == nil && globalPoison != nil {
+		blockPoisonedTools = *globalPoison
+	}
+	blockSecretArgs := sc.BlockSecretArgsEnabled()
+	if sc.BlockSecretArgs == nil && globalSecretArgs != nil {
+		blockSecretArgs = *globalSecretArgs
+	}
+	blockPrivateNet := sc.BlockPrivateNetEnabled()
+	if sc.BlockPrivateNet == nil && globalPrivateNet != nil {
+		blockPrivateNet = *globalPrivateNet
+	}
 
 	idleStr := ""
 	if sc.IdleTimeout.Duration > 0 {
 		idleStr = sc.IdleTimeout.Duration.String()
+	}
+	cacheTTLStr := ""
+	if sc.CacheTTL.Duration > 0 {
+		cacheTTLStr = sc.CacheTTL.Duration.String()
 	}
 	return EditableServerConfig{
 		Name:          name,
@@ -119,13 +177,28 @@ func (g *Gateway) GetEditableServerConfig(name string) (EditableServerConfig, er
 		Tags:          sc.Tags,
 		AllowTools:    sc.AllowTools,
 		DenyTools:     sc.DenyTools,
+		AskTools:      sc.AskTools,
+		CacheTools:    sc.CacheTools,
+		CacheTTL:      cacheTTLStr,
 		IdleTimeout:   idleStr,
-		MaxConcurrent: sc.MaxConcurrent,
+		MaxConcurrent:   sc.MaxConcurrent,
+		RateLimitPerMin: sc.RateLimitPerMin,
+		RateLimitBurst:  sc.RateLimitBurst,
 		KeepWarm:      sc.KeepWarm,
 		Disabled:      sc.Disabled,
 		ValidateArgs:  validateArgs,
-		RedactSecrets: redactSecrets,
-		InheritEnv:    sc.InheritEnvEnabled(),
+		RedactSecrets:      redactSecrets,
+		PinTools:           pinTools,
+		BlockPoisonedTools: blockPoisonedTools,
+		BlockSecretArgs:    blockSecretArgs,
+		BlockPrivateNet:    blockPrivateNet,
+		AllowedPaths:       sc.AllowedPaths,
+		StripFields:        sc.StripFields,
+		MaxArrayItems:      sc.MaxArrayItems,
+		MaxMemoryMB:        sc.MaxMemoryMB,
+		MaxProcesses:       sc.MaxProcesses,
+		MaxCPUPercent:      sc.MaxCPUPercent,
+		InheritEnv:         sc.InheritEnvEnabled(),
 		EnvKeys:       sortedMapKeys(sc.Env),
 		HeaderKeys:    sortedMapKeys(sc.Headers),
 	}, nil
@@ -232,7 +305,20 @@ func (g *Gateway) UpsertServer(req UpsertServerRequest) error {
 	base.Tags = cleanStringSlice(req.Tags)
 	base.AllowTools = cleanStringSlice(req.AllowTools)
 	base.DenyTools = cleanStringSlice(req.DenyTools)
+	base.AskTools = cleanStringSlice(req.AskTools)
+	base.CacheTools = cleanStringSlice(req.CacheTools)
+	base.AllowedPaths = cleanStringSlice(req.AllowedPaths)
+	base.StripFields = cleanStringSlice(req.StripFields)
+	if req.MaxArrayItems != nil {
+		base.MaxArrayItems = *req.MaxArrayItems
+	}
 	base.MaxConcurrent = req.MaxConcurrent
+	if req.RateLimitPerMin != nil {
+		base.RateLimitPerMin = *req.RateLimitPerMin
+	}
+	if req.RateLimitBurst != nil {
+		base.RateLimitBurst = *req.RateLimitBurst
+	}
 	base.KeepWarm = req.KeepWarm
 	base.Disabled = req.Disabled
 	if req.ValidateArgs != nil {
@@ -242,6 +328,31 @@ func (g *Gateway) UpsertServer(req UpsertServerRequest) error {
 	if req.RedactSecrets != nil {
 		v := *req.RedactSecrets
 		base.RedactSecrets = &v
+	}
+	if req.PinTools != nil {
+		v := *req.PinTools
+		base.PinTools = &v
+	}
+	if req.BlockPoisonedTools != nil {
+		v := *req.BlockPoisonedTools
+		base.BlockPoisonedTools = &v
+	}
+	if req.BlockSecretArgs != nil {
+		v := *req.BlockSecretArgs
+		base.BlockSecretArgs = &v
+	}
+	if req.BlockPrivateNet != nil {
+		v := *req.BlockPrivateNet
+		base.BlockPrivateNet = &v
+	}
+	if req.MaxMemoryMB != nil {
+		base.MaxMemoryMB = *req.MaxMemoryMB
+	}
+	if req.MaxProcesses != nil {
+		base.MaxProcesses = *req.MaxProcesses
+	}
+	if req.MaxCPUPercent != nil {
+		base.MaxCPUPercent = *req.MaxCPUPercent
 	}
 	if req.InheritEnv != nil {
 		v := *req.InheritEnv
@@ -257,6 +368,15 @@ func (g *Gateway) UpsertServer(req UpsertServerRequest) error {
 	} else {
 		base.IdleTimeout = config.Duration{}
 	}
+	if rawTTL := strings.TrimSpace(req.CacheTTL); rawTTL != "" {
+		d, pErr := time.ParseDuration(rawTTL)
+		if pErr != nil || d <= 0 {
+			return fmt.Errorf("invalid cacheTTL %q (e.g. 30s, 2m)", rawTTL)
+		}
+		base.CacheTTL = config.Duration{Duration: d}
+	} else {
+		base.CacheTTL = config.Duration{}
+	}
 
 	if transport == "http" {
 		base.URL = strings.TrimSpace(req.URL)
@@ -264,6 +384,9 @@ func (g *Gateway) UpsertServer(req UpsertServerRequest) error {
 		base.Args = nil
 		base.Dir = ""
 		base.Env = nil
+		base.MaxMemoryMB = 0
+		base.MaxProcesses = 0
+		base.MaxCPUPercent = 0
 		base.Headers = applySecretPatch(base.Headers, req.HeaderPatch)
 	} else {
 		base.Command = strings.TrimSpace(req.Command)
@@ -381,6 +504,11 @@ func (g *Gateway) ToggleServerDisabled(name string, disabled bool) error {
 
 // SetServerToolPolicy updates allowTools/denyTools for a server in config.json atomically and hot-reloads.
 func (g *Gateway) SetServerToolPolicy(name string, allowTools, denyTools []string) error {
+	return g.SetServerToolPolicyWithAsk(name, allowTools, denyTools, nil)
+}
+
+// SetServerToolPolicyWithAsk updates allowTools/denyTools (and optionally askTools) atomically and hot-reloads.
+func (g *Gateway) SetServerToolPolicyWithAsk(name string, allowTools, denyTools []string, askTools *[]string) error {
 	g.reloadMu.Lock()
 	defer g.reloadMu.Unlock()
 
@@ -398,6 +526,9 @@ func (g *Gateway) SetServerToolPolicy(name string, allowTools, denyTools []strin
 	}
 	sc.AllowTools = cleanStringSlice(allowTools)
 	sc.DenyTools = cleanStringSlice(denyTools)
+	if askTools != nil {
+		sc.AskTools = cleanStringSlice(*askTools)
+	}
 	raw.Servers[name] = sc
 
 	if err := config.SaveAtomic(cfgPath, raw); err != nil {
@@ -410,7 +541,7 @@ func (g *Gateway) SetServerToolPolicy(name string, allowTools, denyTools []strin
 		Kind:    "config",
 		Server:  name,
 		Status:  "ok",
-		Message: fmt.Sprintf("updated tool policy (allow=%d deny=%d)", len(sc.AllowTools), len(sc.DenyTools)),
+		Message: fmt.Sprintf("updated tool policy (allow=%d deny=%d ask=%d)", len(sc.AllowTools), len(sc.DenyTools), len(sc.AskTools)),
 	})
 	return nil
 }

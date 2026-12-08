@@ -18,7 +18,12 @@ const (
 	processQueryLimitedInformation  = 0x1000
 	jobObjectBasicProcessIdListClass = 3
 	jobObjectExtendedLimitInfoClass  = 9
-	jobObjectLimitKillOnJobClose    = 0x00002000
+	jobObjectCpuRateControlInfoClass = 15
+	jobObjectLimitActiveProcess      = 0x00000008
+	jobObjectLimitJobMemory          = 0x00000200
+	jobObjectLimitKillOnJobClose     = 0x00002000
+	jobObjectCpuRateControlEnable    = 0x00000001
+	jobObjectCpuRateControlHardCap   = 0x00000004
 )
 
 var (
@@ -62,6 +67,11 @@ type jobObjectExtendedLimitInfo struct {
 	PeakJobMemoryUsed     uintptr
 }
 
+type jobObjectCpuRateControlInfo struct {
+	ControlFlags uint32
+	CpuRate      uint32
+}
+
 type processMemoryCounters struct {
 	CB                         uint32
 	PageFaultCount             uint32
@@ -85,46 +95,108 @@ func configureCmd(cmd *exec.Cmd) {
 	}
 }
 
-func initProcControl(cmd *exec.Cmd) *procControl {
+func initProcControl(cmd *exec.Cmd, maxMemoryMB, maxProcesses, maxCPUPercent int) (*procControl, string) {
 	ctrl := &procControl{}
 	if cmd == nil || cmd.Process == nil {
-		return ctrl
+		return ctrl, ""
 	}
+	hasQuotas := maxMemoryMB > 0 || maxProcesses > 0 || maxCPUPercent > 0
 
 	jobRaw, _, _ := procCreateJobObjectW.Call(0, 0)
 	if jobRaw == 0 {
-		return ctrl
+		if hasQuotas {
+			return ctrl, "CreateJobObjectW failed; process-tree quotas not enforced"
+		}
+		return ctrl, ""
 	}
 	job := syscall.Handle(jobRaw)
 
 	var info jobObjectExtendedLimitInfo
 	info.BasicLimitInformation.LimitFlags = jobObjectLimitKillOnJobClose
+	if maxMemoryMB > 0 {
+		bytesLimit := uint64(maxMemoryMB) * 1024 * 1024
+		const maxUintptr = uint64(^uintptr(0))
+		if bytesLimit > maxUintptr {
+			bytesLimit = maxUintptr
+		}
+		info.BasicLimitInformation.LimitFlags |= jobObjectLimitJobMemory
+		info.JobMemoryLimit = uintptr(bytesLimit)
+	}
+	if maxProcesses > 0 {
+		info.BasicLimitInformation.LimitFlags |= jobObjectLimitActiveProcess
+		info.BasicLimitInformation.ActiveProcessLimit = uint32(maxProcesses)
+	}
+	var warn string
 	ok, _, _ := procSetInfoJobObject.Call(
 		uintptr(job),
 		uintptr(jobObjectExtendedLimitInfoClass),
 		uintptr(unsafe.Pointer(&info)),
 		unsafe.Sizeof(info),
 	)
+	if ok == 0 && hasQuotas {
+		// Fall back to kill-on-close only if nested job limits reject extra quotas.
+		warn = "Windows Job Object quotas (maxMemoryMB/maxProcesses) rejected; fell back to kill-on-close only"
+		info = jobObjectExtendedLimitInfo{}
+		info.BasicLimitInformation.LimitFlags = jobObjectLimitKillOnJobClose
+		ok, _, _ = procSetInfoJobObject.Call(
+			uintptr(job),
+			uintptr(jobObjectExtendedLimitInfoClass),
+			uintptr(unsafe.Pointer(&info)),
+			unsafe.Sizeof(info),
+		)
+	}
 	if ok == 0 {
 		_ = syscall.CloseHandle(job)
-		return ctrl
+		if hasQuotas {
+			return ctrl, "SetInformationJobObject failed; process-tree quotas not enforced"
+		}
+		return ctrl, ""
+	}
+
+	if maxCPUPercent > 0 {
+		pct := maxCPUPercent
+		if pct > 100 {
+			pct = 100
+		}
+		cpuInfo := jobObjectCpuRateControlInfo{
+			ControlFlags: jobObjectCpuRateControlEnable | jobObjectCpuRateControlHardCap,
+			CpuRate:      uint32(pct) * 100,
+		}
+		cpuOK, _, _ := procSetInfoJobObject.Call(
+			uintptr(job),
+			uintptr(jobObjectCpuRateControlInfoClass),
+			uintptr(unsafe.Pointer(&cpuInfo)),
+			unsafe.Sizeof(cpuInfo),
+		)
+		if cpuOK == 0 {
+			if warn != "" {
+				warn += "; "
+			}
+			warn += "Windows Job Object CPU cap (maxCPUPercent) rejected"
+		}
 	}
 
 	hProc, err := syscall.OpenProcess(processSetQuota|processTerminate, false, uint32(cmd.Process.Pid))
 	if err != nil {
 		_ = syscall.CloseHandle(job)
-		return ctrl
+		if hasQuotas {
+			return ctrl, "OpenProcess failed for Job Object assignment; quotas not enforced"
+		}
+		return ctrl, ""
 	}
 	defer syscall.CloseHandle(hProc)
 
 	assigned, _, _ := procAssignProcessToJob.Call(uintptr(job), uintptr(hProc))
 	if assigned == 0 {
 		_ = syscall.CloseHandle(job)
-		return ctrl
+		if hasQuotas {
+			return ctrl, "AssignProcessToJobObject failed; process-tree quotas not enforced"
+		}
+		return ctrl, ""
 	}
 
 	ctrl.job = job
-	return ctrl
+	return ctrl, warn
 }
 
 func (c *procControl) killTree(cmd *exec.Cmd, reaped bool) {

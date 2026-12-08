@@ -85,8 +85,15 @@ type Stats struct {
 	ValidationRejects int64 `json:"validation_rejects"`
 	LoopBlocks        int64 `json:"loop_blocks"`
 	Redactions        int64 `json:"secret_redactions"`
+	SecretArgBlocks   int64 `json:"secret_arg_blocks,omitempty"`
+	PinBlocks         int64 `json:"pin_blocks,omitempty"`
+	PoisonBlocks      int64 `json:"poison_blocks,omitempty"`
+	ApprovalDenies    int64 `json:"approval_denies,omitempty"`
+	PathBlocks        int64 `json:"path_blocks,omitempty"`
+	RateLimitBlocks   int64 `json:"rate_limit_blocks,omitempty"`
 	Spills            int64 `json:"output_spills"`
 	BytesSpilled      int64 `json:"bytes_spilled"`
+	BytesTrimmed      int64 `json:"bytes_trimmed,omitempty"`
 }
 
 // Tracker records thread-safe guard metrics across requests.
@@ -94,12 +101,25 @@ type Tracker struct {
 	validationRejects atomic.Int64
 	loopBlocks        atomic.Int64
 	redactions        atomic.Int64
+	secretArgBlocks   atomic.Int64
+	pinBlocks         atomic.Int64
+	poisonBlocks      atomic.Int64
+	approvalDenies    atomic.Int64
+	pathBlocks        atomic.Int64
+	rateLimitBlocks   atomic.Int64
 	spills            atomic.Int64
 	bytesSpilled      atomic.Int64
+	bytesTrimmed      atomic.Int64
 }
 
 func (t *Tracker) RecordValidationReject() { t.validationRejects.Add(1) }
 func (t *Tracker) RecordLoopBlock()        { t.loopBlocks.Add(1) }
+func (t *Tracker) RecordSecretArgBlock()   { t.secretArgBlocks.Add(1) }
+func (t *Tracker) RecordPinBlock()         { t.pinBlocks.Add(1) }
+func (t *Tracker) RecordPoisonBlock()      { t.poisonBlocks.Add(1) }
+func (t *Tracker) RecordApprovalDeny()     { t.approvalDenies.Add(1) }
+func (t *Tracker) RecordPathBlock()        { t.pathBlocks.Add(1) }
+func (t *Tracker) RecordRateLimitBlock()   { t.rateLimitBlocks.Add(1) }
 func (t *Tracker) RecordRedactions(n int) {
 	if n > 0 {
 		t.redactions.Add(int64(n))
@@ -111,6 +131,11 @@ func (t *Tracker) RecordSpill(origBytes int) {
 		t.bytesSpilled.Add(int64(origBytes))
 	}
 }
+func (t *Tracker) RecordTrim(savedBytes int) {
+	if savedBytes > 0 {
+		t.bytesTrimmed.Add(int64(savedBytes))
+	}
+}
 
 // Snapshot returns a copy of current guard counters.
 func (t *Tracker) Snapshot() Stats {
@@ -118,18 +143,28 @@ func (t *Tracker) Snapshot() Stats {
 		ValidationRejects: t.validationRejects.Load(),
 		LoopBlocks:        t.loopBlocks.Load(),
 		Redactions:        t.redactions.Load(),
+		SecretArgBlocks:   t.secretArgBlocks.Load(),
+		PinBlocks:         t.pinBlocks.Load(),
+		PoisonBlocks:      t.poisonBlocks.Load(),
+		ApprovalDenies:    t.approvalDenies.Load(),
+		PathBlocks:        t.pathBlocks.Load(),
+		RateLimitBlocks:   t.rateLimitBlocks.Load(),
 		Spills:            t.spills.Load(),
 		BytesSpilled:      t.bytesSpilled.Load(),
+		BytesTrimmed:      t.bytesTrimmed.Load(),
 	}
 }
 
 // OutputOptions controls secret redaction and large-payload spillover.
 type OutputOptions struct {
 	RedactSecrets  bool
+	StripFields    []string
+	MaxArrayItems  int // <= 0 disables array capping
 	MaxResultBytes int // <= 0 disables spillover
 	SpillDir       string
 	Server         string
 	Tool           string
+	ResourceURI    string // non-empty for resources/read so spillover emits {"contents":[...]}
 }
 
 // OutputReport returns the processed MCP tools/call result and actions taken.
@@ -139,6 +174,7 @@ type OutputReport struct {
 	Spilled       bool
 	SpillPath     string
 	OriginalBytes int
+	BytesTrimmed  int
 }
 
 func marshalNoEscape(v any) ([]byte, error) {
@@ -199,12 +235,34 @@ func redactJSONValue(v any) (any, int) {
 		return x, total
 	case map[string]any:
 		total := 0
+		var renamed map[string]any
 		for k, val := range x {
-			nv, n := redactJSONValue(val)
-			if n > 0 {
-				x[k] = nv
-				total += n
+			rk, kn := RedactString(k)
+			nv, vn := redactJSONValue(val)
+			if kn > 0 {
+				total += kn
+				if renamed == nil {
+					renamed = make(map[string]any, len(x))
+					for ek, ev := range x {
+						renamed[ek] = ev
+					}
+				}
+				delete(renamed, k)
+				renamed[rk] = nv
+				total += vn
+				continue
 			}
+			if vn > 0 {
+				total += vn
+				if renamed != nil {
+					renamed[k] = nv
+				} else {
+					x[k] = nv
+				}
+			}
+		}
+		if renamed != nil {
+			return renamed, total
 		}
 		return x, total
 	default:
@@ -253,6 +311,14 @@ func ProcessOutput(raw json.RawMessage, opts OutputOptions) OutputReport {
 		}
 	}
 
+	if (len(opts.StripFields) > 0 || opts.MaxArrayItems > 0) && len(bytes.TrimSpace(current)) > 0 {
+		if trimmedRes, changed := trimMCPResultPayload(current, opts.StripFields, opts.MaxArrayItems); changed && len(trimmedRes) < len(current) {
+			rep.BytesTrimmed = len(current) - len(trimmedRes)
+			current = trimmedRes
+			rep.Result = current
+		}
+	}
+
 	if opts.MaxResultBytes <= 0 || len(current) <= opts.MaxResultBytes {
 		return rep
 	}
@@ -297,15 +363,29 @@ func ProcessOutput(raw json.RawMessage, opts OutputOptions) OutputReport {
 		sb.WriteString(utf8Tail(spillBody, tailCap))
 	}
 
-	compact, err := marshalNoEscape(map[string]any{
-		"content": []map[string]any{
-			{
-				"type": "text",
-				"text": sb.String(),
+	var compactPayload any
+	if opts.ResourceURI != "" {
+		compactPayload = map[string]any{
+			"contents": []map[string]any{
+				{
+					"uri":      opts.ResourceURI,
+					"mimeType": "text/plain",
+					"text":     sb.String(),
+				},
 			},
-		},
-		"isError": isErr,
-	})
+		}
+	} else {
+		compactPayload = map[string]any{
+			"content": []map[string]any{
+				{
+					"type": "text",
+					"text": sb.String(),
+				},
+			},
+			"isError": isErr,
+		}
+	}
+	compact, err := marshalNoEscape(compactPayload)
 	if err == nil {
 		rep.Result = compact
 		rep.Spilled = true
@@ -322,6 +402,29 @@ func extractSpillPayload(raw json.RawMessage) (body string, ext string, isError 
 	if rawErr, ok := top["isError"]; ok {
 		_ = json.Unmarshal(rawErr, &isError)
 	}
+	// Handle MCP resources/read {"contents":[...]} envelopes cleanly.
+	if rawContents, hasContents := top["contents"]; hasContents && len(top) == 1 {
+		var rBlocks []struct {
+			Text string `json:"text"`
+			Blob string `json:"blob"`
+		}
+		if err := json.Unmarshal(rawContents, &rBlocks); err == nil && len(rBlocks) > 0 {
+			parts := make([]string, 0, len(rBlocks))
+			allText := true
+			for _, b := range rBlocks {
+				if b.Blob != "" || b.Text == "" {
+					allText = false
+					break
+				}
+				parts = append(parts, b.Text)
+			}
+			if allText {
+				return strings.Join(parts, "\n"), ".txt", false
+			}
+		}
+		return string(raw), ".json", false
+	}
+
 	// Preserve structuredContent or any extra top-level fields by spilling raw JSON.
 	for k := range top {
 		if k != "content" && k != "isError" {
@@ -453,4 +556,217 @@ func utf8Tail(s string, maxBytes int) string {
 		start++
 	}
 	return s[start:]
+}
+
+// DetectSecretsJSON scans a JSON payload for high-confidence secrets and returns
+// sorted secret category labels (never the secret values themselves).
+func DetectSecretsJSON(raw json.RawMessage) []string {
+	trimmed := bytes.TrimSpace(raw)
+	if len(trimmed) == 0 {
+		return nil
+	}
+	found := make(map[string]struct{})
+	scan := func(s string) {
+		cur := s
+		if cur == "" {
+			return
+		}
+		for _, rule := range secretRules {
+			if rule.foldHint {
+				if !strings.Contains(strings.ToLower(cur), rule.hint) {
+					continue
+				}
+			} else if !strings.Contains(cur, rule.hint) {
+				continue
+			}
+			if rule.re.MatchString(cur) {
+				found[secretCategoryLabel(rule.replacement)] = struct{}{}
+				cur = rule.re.ReplaceAllString(cur, rule.replacement)
+			}
+		}
+	}
+
+	var parsed any
+	if err := json.Unmarshal(trimmed, &parsed); err == nil {
+		walkStrings(parsed, scan)
+	} else {
+		scan(string(trimmed))
+	}
+	if len(found) == 0 {
+		return nil
+	}
+	out := make([]string, 0, len(found))
+	for k := range found {
+		out = append(out, k)
+	}
+	sort.Strings(out)
+	return out
+}
+
+func secretCategoryLabel(replacement string) string {
+	const prefix = "[REDACTED:"
+	idx := strings.Index(replacement, prefix)
+	if idx < 0 {
+		return "SECRET"
+	}
+	rest := replacement[idx+len(prefix):]
+	if end := strings.IndexByte(rest, ']'); end > 0 {
+		return rest[:end]
+	}
+	return "SECRET"
+}
+
+func trimMCPResultPayload(raw json.RawMessage, stripFields []string, maxArrayItems int) (json.RawMessage, bool) {
+	stripSet := make(map[string]struct{}, len(stripFields))
+	for _, f := range stripFields {
+		if k := strings.TrimSpace(f); k != "" {
+			stripSet[k] = struct{}{}
+		}
+	}
+	if len(stripSet) == 0 && maxArrayItems <= 0 {
+		return raw, false
+	}
+	decoded, err := decodeWithNumber(raw)
+	if err != nil {
+		return raw, false
+	}
+	rootObj, ok := decoded.(map[string]any)
+	if !ok {
+		trimmed, changed := trimJSONValue(decoded, stripSet, maxArrayItems, 0)
+		if !changed {
+			return raw, false
+		}
+		out, mErr := marshalNoEscape(trimmed)
+		if mErr != nil {
+			return raw, false
+		}
+		return out, true
+	}
+
+	trimEmbeddedText := func(arr []any, requireTextType bool) bool {
+		mod := false
+		for _, item := range arr {
+			cm, ok := item.(map[string]any)
+			if !ok {
+				continue
+			}
+			if requireTextType {
+				if typ, _ := cm["type"].(string); typ != "text" {
+					continue
+				}
+			}
+			txt, hasTxt := cm["text"].(string)
+			if !hasTxt {
+				continue
+			}
+			tTrim := strings.TrimSpace(txt)
+			if len(tTrim) < 2 || (tTrim[0] != '{' && tTrim[0] != '[') {
+				continue
+			}
+			inner, decErr := decodeWithNumber([]byte(tTrim))
+			if decErr != nil {
+				continue
+			}
+			nt, ch := trimJSONValue(inner, stripSet, maxArrayItems, 0)
+			if !ch {
+				continue
+			}
+			if enc, mErr := marshalNoEscape(nt); mErr == nil {
+				cm["text"] = string(enc)
+				mod = true
+			}
+		}
+		return mod
+	}
+
+	changed := false
+	isEnvelope := false
+	// 1. Trim structuredContent if present (tools/call).
+	if scVal, hasSC := rootObj["structuredContent"]; hasSC {
+		isEnvelope = true
+		if nt, ch := trimJSONValue(scVal, stripSet, maxArrayItems, 0); ch {
+			rootObj["structuredContent"] = nt
+			changed = true
+		}
+	}
+	// 2. Trim embedded JSON inside MCP tools/call content[].text blocks without altering outer content[].
+	if contentArr, ok := rootObj["content"].([]any); ok {
+		isEnvelope = true
+		if trimEmbeddedText(contentArr, true) {
+			changed = true
+		}
+	}
+	// 3. Trim embedded JSON inside MCP resources/read contents[].text blocks without altering outer contents[] / uri / mimeType.
+	if contentsArr, ok := rootObj["contents"].([]any); ok {
+		isEnvelope = true
+		if trimEmbeddedText(contentsArr, false) {
+			changed = true
+		}
+	}
+	// 4. Fallback for non-MCP raw JSON objects (no content/contents/structuredContent envelope).
+	if !isEnvelope {
+		if nt, ch := trimJSONValue(rootObj, stripSet, maxArrayItems, 0); ch {
+			if out, mErr := marshalNoEscape(nt); mErr == nil {
+				return out, true
+			}
+		}
+	}
+
+	if !changed {
+		return raw, false
+	}
+	out, mErr := marshalNoEscape(rootObj)
+	if mErr != nil {
+		return raw, false
+	}
+	return out, true
+}
+
+const maxTrimDepth = 64
+
+func trimJSONValue(v any, stripSet map[string]struct{}, maxArrayItems, depth int) (any, bool) {
+	if depth >= maxTrimDepth {
+		return v, false
+	}
+	switch cur := v.(type) {
+	case map[string]any:
+		changed := false
+		for k, val := range cur {
+			if _, drop := stripSet[k]; drop {
+				delete(cur, k)
+				changed = true
+				continue
+			}
+			nv, ch := trimJSONValue(val, stripSet, maxArrayItems, depth+1)
+			if ch {
+				cur[k] = nv
+				changed = true
+			}
+		}
+		return cur, changed
+
+	case []any:
+		changed := false
+		origLen := len(cur)
+		if maxArrayItems > 0 && origLen > maxArrayItems {
+			cur = cur[:maxArrayItems]
+			changed = true
+		}
+		for i, item := range cur {
+			nv, ch := trimJSONValue(item, stripSet, maxArrayItems, depth+1)
+			if ch {
+				cur[i] = nv
+				changed = true
+			}
+		}
+		if maxArrayItems > 0 && origLen > maxArrayItems {
+			cur = append(cur, map[string]any{
+				"_mcplazy_truncated": fmt.Sprintf("showing first %d of %d items", maxArrayItems, origLen),
+			})
+		}
+		return cur, changed
+
+	default:
+		return v, false
+	}
 }

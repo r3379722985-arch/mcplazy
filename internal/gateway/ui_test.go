@@ -13,6 +13,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/r3379722985-arch/mcplazy/internal/catalog"
 	"github.com/r3379722985-arch/mcplazy/internal/config"
 	"github.com/r3379722985-arch/mcplazy/internal/jsonrpc"
 )
@@ -683,5 +684,100 @@ func TestConsoleOriginStrictSamePortAndIPv6Normalization(t *testing.T) {
 	// /mcp allowedOrigin still allows local MCP Inspector on another loopback port.
 	if !allowedOrigin("http://localhost:6274", "127.0.0.1:8787") {
 		t.Fatalf("expected /mcp allowedOrigin to permit local loopback inspector")
+	}
+}
+
+func TestDNSRebindingHostHeaderBlockedWithoutOriginAndAllowedHostsOverride(t *testing.T) {
+	tmpDir := t.TempDir()
+	cfg := &config.Config{
+		CachePath: filepath.Join(tmpDir, "tools_cache.json"),
+		Servers: map[string]config.ServerConfig{
+			"demo": {Command: "echo"},
+		},
+	}
+	cfg.ApplyDefaults(tmpDir)
+	var stderr bytes.Buffer
+	gw := New(cfg, &stderr)
+	defer gw.Close()
+
+	// 1. Default handler rejects untrusted domain in Host header even when Origin header is absent (same-origin GET DNS rebinding).
+	h := gw.HTTPHandler(HTTPOptions{})
+	for _, target := range []string{"/api/state", "/ui/", "/mcp"} {
+		method := http.MethodGet
+		if target == "/mcp" {
+			method = http.MethodPost
+		}
+		req := httptest.NewRequest(method, "http://evil.example.com:8787"+target, strings.NewReader(`{"jsonrpc":"2.0","id":1,"method":"ping"}`))
+		req.Host = "evil.example.com:8787"
+		rec := httptest.NewRecorder()
+		h.ServeHTTP(rec, req)
+		if rec.Code != http.StatusForbidden {
+			t.Fatalf("expected 403 for untrusted Host on %s without Origin, got %d", target, rec.Code)
+		}
+	}
+
+	// 2. Explicit AllowedHosts permits configured reverse-proxy domain.
+	hProxy := gw.HTTPHandler(HTTPOptions{AllowedHosts: []string{"mcp.internal.example"}})
+	okReq := httptest.NewRequest(http.MethodGet, "http://mcp.internal.example/api/state", nil)
+	okReq.Host = "mcp.internal.example"
+	okRec := httptest.NewRecorder()
+	hProxy.ServeHTTP(okRec, okReq)
+	if okRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for explicitly allowed reverse-proxy Host, got %d", okRec.Code)
+	}
+
+	// 3. Explicit AllowedHosts with :443 also matches HTTPS reverse-proxy Host header omitting default :443.
+	hHTTPS := gw.HTTPHandler(HTTPOptions{AllowedHosts: []string{"mcp.tls.example:443"}})
+	tlsReq := httptest.NewRequest(http.MethodGet, "https://mcp.tls.example/api/state", nil)
+	tlsReq.Host = "mcp.tls.example"
+	tlsRec := httptest.NewRecorder()
+	hHTTPS.ServeHTTP(tlsRec, tlsReq)
+	if tlsRec.Code != http.StatusOK {
+		t.Fatalf("expected 200 for HTTPS reverse-proxy Host matching :443 entry, got %d", tlsRec.Code)
+	}
+}
+
+func TestUIServersPinEndpointApprovesQuarantinedTools(t *testing.T) {
+	tmpDir := t.TempDir()
+	pinTrue := true
+	cfg := &config.Config{
+		CachePath: filepath.Join(tmpDir, "tools_cache.json"),
+		PinTools:  &pinTrue,
+		Servers: map[string]config.ServerConfig{
+			"demo": {Command: "echo"},
+		},
+	}
+	cfg.ApplyDefaults(tmpDir)
+	var stderr bytes.Buffer
+	gw := New(cfg, &stderr)
+	defer gw.Close()
+
+	// Seed baseline then drift tool definition so it becomes quarantined.
+	_ = gw.Catalog().UpdateServer("demo", []catalog.Tool{
+		{Name: "t1", Description: "v1", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	})
+	_, _ = gw.Catalog().UpdateServerWithPins("demo", []catalog.Tool{
+		{Name: "t1", Description: "v2 drifted", InputSchema: json.RawMessage(`{"type":"object"}`)},
+	}, true, false)
+	if gw.Catalog().QuarantinedCount("demo") != 1 {
+		t.Fatalf("expected 1 quarantined tool before pin approval")
+	}
+
+	ts := httptest.NewServer(gw.HTTPHandler(HTTPOptions{AuthToken: "pin-tok"}))
+	defer ts.Close()
+
+	req, _ := http.NewRequest(http.MethodPost, ts.URL+"/api/servers/pin", strings.NewReader(`{"server":"demo"}`))
+	req.Header.Set("Content-Type", "application/json")
+	req.Header.Set("Authorization", "Bearer pin-tok")
+	resp, err := ts.Client().Do(req)
+	if err != nil {
+		t.Fatalf("POST /api/servers/pin failed: %v", err)
+	}
+	defer resp.Body.Close()
+	if resp.StatusCode != http.StatusOK {
+		t.Fatalf("expected 200 OK from /api/servers/pin, got %d", resp.StatusCode)
+	}
+	if gw.Catalog().QuarantinedCount("demo") != 0 {
+		t.Fatalf("expected quarantine cleared after /api/servers/pin")
 	}
 }

@@ -141,7 +141,7 @@ func TestBridgeAutoRecoversAfterDaemonSessionReset(t *testing.T) {
 			writeJSONNoEscape(w, &jsonrpc.Message{
 				JSONRPC: jsonrpc.Version,
 				ID:      msg.ID,
-				Result:  json.RawMessage(`{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"mcplazy","version":"0.7.9"}}`),
+				Result:  json.RawMessage(`{"protocolVersion":"2024-11-05","capabilities":{},"serverInfo":{"name":"mcplazy","version":"1.2.0"}}`),
 			})
 			return
 		}
@@ -238,14 +238,14 @@ func TestHTTPBearerCaseInsensitiveAndClientResponseAccepted(t *testing.T) {
 
 func TestHTTPSessionStoreExpiresIdleSessionAfterTTL(t *testing.T) {
 	store := newHTTPSessionStore()
-	sid := store.create()
-	if !store.touch(sid) {
+	sid := store.create("")
+	if !store.touch(sid, "") {
 		t.Fatalf("fresh session should be valid")
 	}
 	store.mu.Lock()
-	store.sessions[sid] = time.Now().Add(-sessionTTL - time.Minute)
+	store.sessions[sid] = httpSessionEntry{lastSeen: time.Now().Add(-sessionTTL - time.Minute)}
 	store.mu.Unlock()
-	if store.touch(sid) {
+	if store.touch(sid, "") {
 		t.Fatalf("session older than sessionTTL should be rejected and evicted")
 	}
 }

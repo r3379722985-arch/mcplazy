@@ -19,11 +19,11 @@ func configureCmd(cmd *exec.Cmd) {
 	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
 }
 
-func initProcControl(cmd *exec.Cmd) *procControl {
+func initProcControl(cmd *exec.Cmd, maxMemoryMB, maxProcesses, maxCPUPercent int) (*procControl, string) {
 	if cmd == nil || cmd.Process == nil {
-		return &procControl{}
+		return &procControl{}, ""
 	}
-	return &procControl{pgid: cmd.Process.Pid}
+	return &procControl{pgid: cmd.Process.Pid}, ""
 }
 
 func (c *procControl) killTree(cmd *exec.Cmd, reaped bool) {

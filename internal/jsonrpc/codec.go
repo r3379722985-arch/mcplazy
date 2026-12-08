@@ -22,6 +22,11 @@ const (
 	CodeMethodNotFound = -32601
 	CodeInvalidParams  = -32602
 	CodeInternalError  = -32603
+
+	// MCP 2026-07-28 specification error codes.
+	CodeHeaderMismatch             = -32020
+	CodeMissingClientCapability    = -32021
+	CodeUnsupportedProtocolVersion = -32022
 )
 
 // Sentinel errors distinguishing framing/decode failures from underlying I/O errors.
@@ -93,8 +98,19 @@ func NewResponse(id json.RawMessage, result any) (*Message, error) {
 // NewErrorResponse builds a JSON-RPC 2.0 error response.
 // Per JSON-RPC 2.0, an unknown id is serialized as null.
 func NewErrorResponse(id json.RawMessage, code int, msg string) *Message {
+	return NewErrorResponseWithData(id, code, msg, nil)
+}
+
+// NewErrorResponseWithData builds a JSON-RPC 2.0 error response with optional structured error data.
+func NewErrorResponseWithData(id json.RawMessage, code int, msg string, data any) *Message {
 	if len(bytes.TrimSpace(id)) == 0 {
 		id = json.RawMessage("null")
+	}
+	var rawData json.RawMessage
+	if data != nil {
+		if b, err := MarshalNoEscape(data); err == nil {
+			rawData = b
+		}
 	}
 	return &Message{
 		JSONRPC: Version,
@@ -102,6 +118,7 @@ func NewErrorResponse(id json.RawMessage, code int, msg string) *Message {
 		Error: &Error{
 			Code:    code,
 			Message: msg,
+			Data:    rawData,
 		},
 	}
 }
