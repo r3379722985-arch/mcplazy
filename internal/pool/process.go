@@ -55,14 +55,19 @@ type Process struct {
 	ctrl    *procControl
 	reaped  bool
 	exitErr error
+	caps    ServerCapabilities
 }
 
 func minimalBaseEnv(hostEnv []string) []string {
 	allowed := map[string]bool{
 		"PATH": true, "HOME": true, "USER": true, "LANG": true, "LC_ALL": true,
 		"TMPDIR": true, "TMP": true, "TEMP": true,
-		"SYSTEMROOT": true, "WINDIR": true, "COMSPEC": true, "PATHEXT": true,
-		"USERPROFILE": true, "APPDATA": true, "LOCALAPPDATA": true,
+		"SYSTEMROOT": true, "SYSTEMDRIVE": true, "WINDIR": true, "COMSPEC": true, "PATHEXT": true,
+		"USERPROFILE": true, "HOMEDRIVE": true, "HOMEPATH": true,
+		"APPDATA": true, "LOCALAPPDATA": true, "PROGRAMDATA": true,
+		"PROGRAMFILES": true, "PROGRAMFILES(X86)": true, "COMMONPROGRAMFILES": true,
+		"OS": true, "NUMBER_OF_PROCESSORS": true,
+		"SSL_CERT_FILE": true, "SSL_CERT_DIR": true, "NODE_EXTRA_CA_CERTS": true,
 	}
 	out := make([]string, 0, len(allowed))
 	for _, entry := range hostEnv {
@@ -160,6 +165,11 @@ func StartProcess(ctx context.Context, name string, cfg config.ServerConfig, std
 	_ = stdoutW.Close()
 	_ = stderrW.Close()
 
+	ctrl, ctrlWarn := initProcControl(cmd, cfg.MaxMemoryMB, cfg.MaxProcesses, cfg.MaxCPUPercent)
+	if ctrlWarn != "" && stderrSink != nil {
+		fmt.Fprintf(stderrSink, "[%s] warning: %s\n", name, ctrlWarn)
+	}
+
 	p := &Process{
 		name:       name,
 		cmd:        cmd,
@@ -173,7 +183,7 @@ func StartProcess(ctx context.Context, name string, cfg config.ServerConfig, std
 		stdoutDone: make(chan struct{}),
 		stderrDone: make(chan struct{}),
 		done:       make(chan struct{}),
-		ctrl:       initProcControl(cmd),
+		ctrl:       ctrl,
 	}
 
 	go p.drainStderr(stderrR)
@@ -190,13 +200,15 @@ func StartProcess(ctx context.Context, name string, cfg config.ServerConfig, std
 		"capabilities":    map[string]any{},
 		"clientInfo": map[string]any{
 			"name":    "mcplazy",
-			"version": "0.7.9",
+			"version": "1.2.0",
 		},
 	}
-	if _, err := p.Call(initCtx, "initialize", initParams); err != nil {
+	initRes, err := p.Call(initCtx, "initialize", initParams)
+	if err != nil {
 		p.Close()
 		return nil, fmt.Errorf("initialize server %q: %w", name, err)
 	}
+	p.caps = parseServerCapabilities(initRes)
 	if err := p.Notify("notifications/initialized", nil); err != nil {
 		p.Close()
 		return nil, fmt.Errorf("notify initialized %q: %w", name, err)
@@ -445,6 +457,11 @@ func (p *Process) Notify(method string, params any) error {
 		Method:  method,
 		Params:  rawParams,
 	})
+}
+
+// Capabilities returns the MCP capabilities advertised by the server during initialize.
+func (p *Process) Capabilities() ServerCapabilities {
+	return p.caps
 }
 
 // Done returns a channel that is closed when the child process and its pipes have fully exited.

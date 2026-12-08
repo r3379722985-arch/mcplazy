@@ -52,7 +52,7 @@ func TestHelperProcess(t *testing.T) {
 			resp, _ := jsonrpc.NewResponse(msg.ID, map[string]any{
 				"protocolVersion": "2024-11-05",
 				"capabilities":    map[string]any{"tools": map[string]any{}},
-				"serverInfo":      map[string]any{"name": "mock-mcp", "version": "0.7.9"},
+				"serverInfo":      map[string]any{"name": "mock-mcp", "version": "1.2.0"},
 			})
 			_ = writer.WriteMessage(resp)
 

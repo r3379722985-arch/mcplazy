@@ -276,6 +276,20 @@ func (p *Pool) IsRunning(name string) bool {
 	return ms.state == StateRunning && ms.proc != nil && ms.proc.Alive()
 }
 
+// ServerCapabilities returns the MCP capabilities advertised by the currently running server.
+func (p *Pool) ServerCapabilities(name string) ServerCapabilities {
+	ms, ok := p.getServer(name)
+	if !ok {
+		return ServerCapabilities{}
+	}
+	ms.mu.Lock()
+	defer ms.mu.Unlock()
+	if ms.proc != nil {
+		return ms.proc.Capabilities()
+	}
+	return ServerCapabilities{}
+}
+
 // Call invokes a JSON-RPC method on the named downstream server, enforcing circuit breaking and lazy start.
 func (p *Pool) Call(ctx context.Context, serverName, method string, params any) (json.RawMessage, error) {
 	if p.closed.Load() {
@@ -429,6 +443,9 @@ func (p *Pool) acquire(ctx context.Context, ms *managedServer) (Client, time.Dur
 			select {
 			case <-slotCh:
 				continue
+			case <-p.stopCh:
+				cancelProbe()
+				return nil, 0, false, ErrPoolClosed
 			case <-ctx.Done():
 				cancelProbe()
 				return nil, 0, false, ctx.Err()
@@ -465,6 +482,9 @@ func (p *Pool) acquire(ctx context.Context, ms *managedServer) (Client, time.Dur
 			select {
 			case <-waitCh:
 				continue
+			case <-p.stopCh:
+				cancelProbe()
+				return nil, 0, false, ErrPoolClosed
 			case <-ctx.Done():
 				cancelProbe()
 				return nil, 0, false, ctx.Err()

@@ -5,7 +5,6 @@ import (
 	"context"
 	_ "embed"
 	"encoding/json"
-	"errors"
 	"fmt"
 	"io"
 	"net/http"
@@ -29,8 +28,10 @@ type DashboardServer struct {
 	pool.ServerStats
 	Description   string   `json:"description,omitempty"`
 	Tags          []string `json:"tags,omitempty"`
-	CachedTools   int      `json:"cached_tools"`
-	Target        string   `json:"target,omitempty"`
+	CachedTools      int      `json:"cached_tools"`
+	QuarantinedTools int      `json:"quarantined_tools,omitempty"`
+	PinTools         bool     `json:"pin_tools,omitempty"`
+	Target           string   `json:"target,omitempty"`
 	IdleTimeout   string   `json:"idle_timeout,omitempty"`
 	MaxConcurrent int      `json:"max_concurrent,omitempty"`
 	ValidateArgs  bool     `json:"validate_args"`
@@ -39,6 +40,8 @@ type DashboardServer struct {
 	Disabled      bool     `json:"disabled,omitempty"`
 	AllowTools    []string `json:"allow_tools,omitempty"`
 	DenyTools     []string `json:"deny_tools,omitempty"`
+	AskTools      []string `json:"ask_tools,omitempty"`
+	CacheTools    []string `json:"cache_tools,omitempty"`
 	EnvKeys       []string `json:"env_keys,omitempty"`
 	HeaderKeys    []string `json:"header_keys,omitempty"`
 }
@@ -57,8 +60,11 @@ type DashboardState struct {
 	Servers         []DashboardServer  `json:"servers"`
 	DisabledServers []DashboardServer  `json:"disabled_servers,omitempty"`
 	Tokens          catalog.TokenStats `json:"tokens"`
-	Guard           guard.Stats        `json:"guard"`
-	Events          []Event            `json:"events"`
+	Guard            guard.Stats        `json:"guard"`
+	Cache            CacheStats         `json:"cache"`
+	PendingApprovals []PendingApproval  `json:"pending_approvals"`
+	Profiles         []ProfileSummary   `json:"profiles,omitempty"`
+	Events           []Event            `json:"events"`
 	LogCount        int                `json:"log_count"`
 	LogSeq          uint64             `json:"log_seq"`
 }
@@ -114,11 +120,17 @@ func (g *Gateway) dashboardSnapshot(mcpHTTPEnabled bool) DashboardState {
 		if sc.IsRemote() {
 			target = sanitizeTargetURL(sc.URL)
 		}
+		quarantinedTools := 0
+		if sc.PinToolsEnabled() {
+			quarantinedTools = g.catalog.UnpinnedOrDriftedCount(st.Name)
+		}
 		servers = append(servers, DashboardServer{
-			ServerStats:   st,
-			Description:   sc.Description,
-			Tags:          sc.Tags,
-			CachedTools:   g.catalog.ToolCount(st.Name),
+			ServerStats:      st,
+			Description:      sc.Description,
+			Tags:             sc.Tags,
+			CachedTools:      g.catalog.ToolCount(st.Name),
+			QuarantinedTools: quarantinedTools,
+			PinTools:         sc.PinToolsEnabled(),
 			Target:        target,
 			IdleTimeout:   sc.IdleTimeout.Duration.String(),
 			MaxConcurrent: sc.MaxConcurrent,
@@ -127,6 +139,8 @@ func (g *Gateway) dashboardSnapshot(mcpHTTPEnabled bool) DashboardState {
 			InheritEnv:    sc.InheritEnvEnabled(),
 			AllowTools:    sc.AllowTools,
 			DenyTools:     sc.DenyTools,
+			AskTools:      sc.AskTools,
+			CacheTools:    sc.CacheTools,
 			EnvKeys:       sortedMapKeys(sc.Env),
 			HeaderKeys:    sortedMapKeys(sc.Headers),
 		})
@@ -172,6 +186,8 @@ func (g *Gateway) dashboardSnapshot(mcpHTTPEnabled bool) DashboardState {
 				Disabled:      true,
 				AllowTools:    sc.AllowTools,
 				DenyTools:     sc.DenyTools,
+				AskTools:      sc.AskTools,
+				CacheTools:    sc.CacheTools,
 				EnvKeys:       sortedMapKeys(sc.Env),
 				HeaderKeys:    sortedMapKeys(sc.Headers),
 			})
@@ -192,8 +208,11 @@ func (g *Gateway) dashboardSnapshot(mcpHTTPEnabled bool) DashboardState {
 		Servers:         servers,
 		DisabledServers: disabledServers,
 		Tokens:          g.catalog.TokenSavings(),
-		Guard:           g.guard.Snapshot(),
-		Events:          g.events.Recent(100),
+		Guard:            g.guard.Snapshot(),
+		Cache:            g.cache.Snapshot(),
+		PendingApprovals: g.approvals.Pending(),
+		Profiles:         g.profileSummaries(),
+		Events:           g.events.Recent(100),
 		LogCount:        g.logs.Count(),
 		LogSeq:          g.logs.Seq(),
 	}
@@ -212,6 +231,10 @@ func marshalJSONNoEscapeBytes(v any) ([]byte, error) {
 func (g *Gateway) registerUIRoutes(mux *http.ServeMux, opts HTTPOptions, mcpHTTPEnabled bool) {
 	serveHTML := func(w http.ResponseWriter, r *http.Request) {
 		setWriteDeadline(w, 30*time.Second)
+		if !allowedHostHeader(r.Host, opts.AllowedHosts) {
+			http.Error(w, "forbidden Host header", http.StatusForbidden)
+			return
+		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {
 			w.Header().Set("Allow", "GET, HEAD")
 			http.Error(w, "method not allowed", http.StatusMethodNotAllowed)
@@ -241,7 +264,11 @@ func (g *Gateway) registerUIRoutes(mux *http.ServeMux, opts HTTPOptions, mcpHTTP
 	})
 
 	guardAPI := func(w http.ResponseWriter, r *http.Request, allowedMethod string) bool {
-		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !allowedConsoleOrigin(origin, r.Host) {
+		if !allowedHostHeader(r.Host, opts.AllowedHosts) {
+			writeAPIError(w, http.StatusForbidden, "forbidden Host header")
+			return false
+		}
+		if origin := strings.TrimSpace(r.Header.Get("Origin")); origin != "" && !allowedConsoleOriginWithHosts(origin, r.Host, opts.AllowedHosts) {
 			writeAPIError(w, http.StatusForbidden, "forbidden Origin header")
 			return false
 		}
@@ -390,9 +417,72 @@ func (g *Gateway) registerUIRoutes(mux *http.ServeMux, opts HTTPOptions, mcpHTTP
 			limit = 200
 		}
 		results := g.catalog.SearchReadOnly(q, srv, true, limit)
+		for i := range results {
+			if sc, _, ok := g.getServerConfig(results[i].Server); ok {
+				results[i].Quarantined = sc.PinToolsEnabled() && results[i].PinStatus != "pinned"
+			}
+		}
 		writeJSONNoEscape(w, map[string]any{
 			"tools": results,
 		})
+	})
+
+	mux.HandleFunc("/api/tools/types", func(w http.ResponseWriter, r *http.Request) {
+		if !guardAPI(w, r, http.MethodGet) {
+			return
+		}
+		setWriteDeadline(w, 30*time.Second)
+		srv := strings.TrimSpace(r.URL.Query().Get("server"))
+		prof := strings.TrimSpace(r.URL.Query().Get("profile"))
+		dts, err := g.ExportTypeScript(srv, prof)
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		w.Header().Set("Content-Type", "text/plain; charset=utf-8")
+		_, _ = io.WriteString(w, dts)
+	})
+
+	mux.HandleFunc("/api/approvals", func(w http.ResponseWriter, r *http.Request) {
+		if !guardAPI(w, r, http.MethodGet) {
+			return
+		}
+		setWriteDeadline(w, 30*time.Second)
+		writeJSONNoEscape(w, map[string]any{
+			"pending": g.approvals.Pending(),
+		})
+	})
+
+	mux.HandleFunc("/api/approvals/decide", func(w http.ResponseWriter, r *http.Request) {
+		if !guardAPI(w, r, http.MethodPost) {
+			return
+		}
+		setWriteDeadline(w, 30*time.Second)
+		var body struct {
+			ID        string          `json:"id"`
+			Decision  string          `json:"decision"` // "allow" or "deny"
+			Reason    string          `json:"reason,omitempty"`
+			Arguments json.RawMessage `json:"arguments,omitempty"`
+		}
+		tooLarge, err := decodeBoundedJSON(w, r, 256*1024, &body, false)
+		if tooLarge {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "request body exceeds 256 KiB limit")
+			return
+		}
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, "invalid JSON body: "+err.Error())
+			return
+		}
+		dec := strings.ToLower(strings.TrimSpace(body.Decision))
+		if dec != "allow" && dec != "deny" {
+			writeAPIError(w, http.StatusBadRequest, `decision must be "allow" or "deny"`)
+			return
+		}
+		if err := g.DecideApproval(body.ID, dec == "allow", body.Reason, body.Arguments); err != nil {
+			writeAPIError(w, http.StatusNotFound, err.Error())
+			return
+		}
+		writeJSONNoEscape(w, map[string]any{"ok": true, "id": strings.TrimSpace(body.ID), "decision": dec})
 	})
 
 	mux.HandleFunc("/api/tools/invoke", func(w http.ResponseWriter, r *http.Request) {
@@ -405,12 +495,12 @@ func (g *Gateway) registerUIRoutes(mux *http.ServeMux, opts HTTPOptions, mcpHTTP
 			Arguments json.RawMessage `json:"arguments"`
 		}
 		const maxInvokeBody = 1 << 20
-		rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, maxInvokeBody+1))
+		rawBody, tooLarge, readErr := readBoundedBody(w, r, maxInvokeBody, 30*time.Second)
 		if readErr != nil {
 			writeAPIError(w, http.StatusBadRequest, "read request body failed: "+readErr.Error())
 			return
 		}
-		if len(rawBody) > maxInvokeBody {
+		if tooLarge {
 			writeAPIError(w, http.StatusRequestEntityTooLarge, "request body exceeds 1 MiB limit")
 			return
 		}
@@ -434,7 +524,12 @@ func (g *Gateway) registerUIRoutes(mux *http.ServeMux, opts HTTPOptions, mcpHTTP
 		var body struct {
 			Server string `json:"server"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || body.Server == "" {
+		tooLarge, err := decodeBoundedJSON(w, r, 4096, &body, false)
+		if tooLarge {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "request body exceeds limit")
+			return
+		}
+		if err != nil || body.Server == "" {
 			writeAPIError(w, http.StatusBadRequest, "request body must contain server")
 			return
 		}
@@ -453,7 +548,12 @@ func (g *Gateway) registerUIRoutes(mux *http.ServeMux, opts HTTPOptions, mcpHTTP
 		var body struct {
 			Server string `json:"server"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil && !errors.Is(err, io.EOF) {
+		tooLarge, err := decodeBoundedJSON(w, r, 4096, &body, true)
+		if tooLarge {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "request body exceeds limit")
+			return
+		}
+		if err != nil {
 			writeAPIError(w, http.StatusBadRequest, "invalid JSON request body")
 			return
 		}
@@ -478,6 +578,31 @@ func (g *Gateway) registerUIRoutes(mux *http.ServeMux, opts HTTPOptions, mcpHTTP
 			return
 		}
 		writeJSONNoEscape(w, map[string]any{"server": body.Server, "tools": n})
+	})
+
+	mux.HandleFunc("/api/servers/pin", func(w http.ResponseWriter, r *http.Request) {
+		if !guardAPI(w, r, http.MethodPost) {
+			return
+		}
+		setWriteDeadline(w, 30*time.Second)
+		var body struct {
+			Server string `json:"server"`
+		}
+		tooLarge, err := decodeBoundedJSON(w, r, 4096, &body, false)
+		if tooLarge {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "request body exceeds limit")
+			return
+		}
+		if err != nil || strings.TrimSpace(body.Server) == "" {
+			writeAPIError(w, http.StatusBadRequest, "request body must contain server")
+			return
+		}
+		n, err := g.ApproveServerPins(strings.TrimSpace(body.Server))
+		if err != nil {
+			writeAPIError(w, http.StatusBadRequest, err.Error())
+			return
+		}
+		writeJSONNoEscape(w, map[string]any{"server": strings.TrimSpace(body.Server), "pinned_tools": n})
 	})
 
 	mux.HandleFunc("/api/reload", func(w http.ResponseWriter, r *http.Request) {
@@ -566,12 +691,12 @@ func (g *Gateway) registerUIRoutes(mux *http.ServeMux, opts HTTPOptions, mcpHTTP
 			return
 		}
 		var req UpsertServerRequest
-		rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, 256*1024+1))
+		rawBody, tooLarge, readErr := readBoundedBody(w, r, 256*1024, 30*time.Second)
 		if readErr != nil {
 			writeAPIError(w, http.StatusBadRequest, "read request body failed: "+readErr.Error())
 			return
 		}
-		if len(rawBody) > 256*1024 {
+		if tooLarge {
 			writeAPIError(w, http.StatusRequestEntityTooLarge, "request body exceeds 256 KiB limit")
 			return
 		}
@@ -594,7 +719,12 @@ func (g *Gateway) registerUIRoutes(mux *http.ServeMux, opts HTTPOptions, mcpHTTP
 		var body struct {
 			Server string `json:"server"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || strings.TrimSpace(body.Server) == "" {
+		tooLarge, err := decodeBoundedJSON(w, r, 4096, &body, false)
+		if tooLarge {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "request body exceeds limit")
+			return
+		}
+		if err != nil || strings.TrimSpace(body.Server) == "" {
 			writeAPIError(w, http.StatusBadRequest, "request body must contain server")
 			return
 		}
@@ -614,7 +744,12 @@ func (g *Gateway) registerUIRoutes(mux *http.ServeMux, opts HTTPOptions, mcpHTTP
 			Server   string `json:"server"`
 			Disabled bool   `json:"disabled"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 4096)).Decode(&body); err != nil || strings.TrimSpace(body.Server) == "" {
+		tooLarge, err := decodeBoundedJSON(w, r, 4096, &body, false)
+		if tooLarge {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "request body exceeds limit")
+			return
+		}
+		if err != nil || strings.TrimSpace(body.Server) == "" {
 			writeAPIError(w, http.StatusBadRequest, "request body must contain server")
 			return
 		}
@@ -631,15 +766,21 @@ func (g *Gateway) registerUIRoutes(mux *http.ServeMux, opts HTTPOptions, mcpHTTP
 		}
 		setWriteDeadline(w, 30*time.Second)
 		var body struct {
-			Server     string   `json:"server"`
-			AllowTools []string `json:"allow_tools"`
-			DenyTools  []string `json:"deny_tools"`
+			Server     string    `json:"server"`
+			AllowTools []string  `json:"allow_tools"`
+			DenyTools  []string  `json:"deny_tools"`
+			AskTools   *[]string `json:"ask_tools,omitempty"`
 		}
-		if err := json.NewDecoder(io.LimitReader(r.Body, 64*1024)).Decode(&body); err != nil || strings.TrimSpace(body.Server) == "" {
+		tooLarge, err := decodeBoundedJSON(w, r, 64*1024, &body, false)
+		if tooLarge {
+			writeAPIError(w, http.StatusRequestEntityTooLarge, "request body exceeds limit")
+			return
+		}
+		if err != nil || strings.TrimSpace(body.Server) == "" {
 			writeAPIError(w, http.StatusBadRequest, "request body must contain server")
 			return
 		}
-		if err := g.SetServerToolPolicy(strings.TrimSpace(body.Server), body.AllowTools, body.DenyTools); err != nil {
+		if err := g.SetServerToolPolicyWithAsk(strings.TrimSpace(body.Server), body.AllowTools, body.DenyTools, body.AskTools); err != nil {
 			writeAPIError(w, http.StatusBadRequest, err.Error())
 			return
 		}
@@ -651,16 +792,16 @@ func (g *Gateway) registerUIRoutes(mux *http.ServeMux, opts HTTPOptions, mcpHTTP
 			return
 		}
 		setWriteDeadline(w, 30*time.Second)
-		rawBody, readErr := io.ReadAll(io.LimitReader(r.Body, 512*1024+1))
+		rawBody, tooLarge, readErr := readBoundedBody(w, r, 512*1024, 30*time.Second)
 		if readErr != nil {
 			writeAPIError(w, http.StatusBadRequest, "read request body failed: "+readErr.Error())
 			return
 		}
-		if len(rawBody) > 512*1024 {
+		if tooLarge {
 			writeAPIError(w, http.StatusRequestEntityTooLarge, "import payload exceeds 512 KiB limit")
 			return
 		}
-		trimmed := bytes.TrimSpace(rawBody)
+		trimmed := bytes.TrimSpace(bytes.TrimPrefix(rawBody, []byte{0xEF, 0xBB, 0xBF}))
 		if len(trimmed) == 0 || trimmed[0] != '{' {
 			writeAPIError(w, http.StatusBadRequest, "request body must contain valid json object")
 			return
@@ -722,6 +863,7 @@ func writeAPIError(w http.ResponseWriter, status int, msg string) {
 func (g *Gateway) UIHandler(opts HTTPOptions) http.Handler {
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", serveHealthz)
+	mux.HandleFunc("/metrics", func(w http.ResponseWriter, r *http.Request) { g.serveMetrics(w, r, opts) })
 	mux.HandleFunc("/favicon.ico", func(w http.ResponseWriter, r *http.Request) {
 		w.WriteHeader(http.StatusNoContent)
 	})
@@ -729,6 +871,10 @@ func (g *Gateway) UIHandler(opts HTTPOptions) http.Handler {
 	mux.HandleFunc("/", func(w http.ResponseWriter, r *http.Request) {
 		if r.URL.Path != "/" {
 			http.NotFound(w, r)
+			return
+		}
+		if !allowedHostHeader(r.Host, opts.AllowedHosts) {
+			http.Error(w, "forbidden Host header", http.StatusForbidden)
 			return
 		}
 		if r.Method != http.MethodGet && r.Method != http.MethodHead {

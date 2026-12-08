@@ -9,6 +9,9 @@
   "circuitCooldown": "30s",
   "validateArgs": true,
   "redactSecrets": true,
+  "pinTools": false,
+  "blockPoisonedTools": false,
+  "blockSecretArgs": false,
   "maxResultBytes": 65536,
   "loopThreshold": 5,
   "loopWindow": "60s",
@@ -16,25 +19,70 @@
     "filesystem": {
       "description": "Local filesystem read/write tools",
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-filesystem", "."],
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-filesystem",
+        "."
+      ],
       "env": {},
-      "tags": ["file", "fs", "local"],
-      "denyTools": ["delete_*", "remove_*"],
+      "tags": [
+        "file",
+        "fs",
+        "local"
+      ],
+      "denyTools": [
+        "delete_*",
+        "remove_*"
+      ],
       "keepWarm": true,
-      "maxConcurrent": 4
+      "maxConcurrent": 4,
+      "askTools": [
+        "write_*",
+        "move_*"
+      ],
+      "cacheTools": [
+        "read_*",
+        "list_*"
+      ],
+      "allowedPaths": [
+        "."
+      ]
     },
     "github": {
       "description": "GitHub repository, issues, and PR tools",
       "command": "npx",
-      "args": ["-y", "@modelcontextprotocol/server-github"],
+      "args": [
+        "-y",
+        "@modelcontextprotocol/server-github"
+      ],
       "env": {
         "GITHUB_PERSONAL_ACCESS_TOKEN": "${GITHUB_PERSONAL_ACCESS_TOKEN:-replace_me}"
       },
       "inheritEnv": false,
-      "tags": ["git", "github", "repo"],
+      "tags": [
+        "git",
+        "github",
+        "repo"
+      ],
       "idleTimeout": "3m",
-      "allowTools": ["get_*", "list_*", "search_*", "create_issue"],
-      "maxConcurrent": 2
+      "allowTools": [
+        "get_*",
+        "list_*",
+        "search_*",
+        "create_issue"
+      ],
+      "maxConcurrent": 2,
+      "maxMemoryMB": 512,
+      "maxProcesses": 16,
+      "maxCPUPercent": 50,
+      "rateLimitPerMin": 60,
+      "rateLimitBurst": 10,
+      "stripFields": [
+        "avatar_url",
+        "gravatar_id",
+        "node_id"
+      ],
+      "maxArrayItems": 20
     },
     "remote_docs": {
       "description": "Remote Streamable HTTP MCP server example",
@@ -42,8 +90,38 @@
       "headers": {
         "Authorization": "Bearer ${REMOTE_MCP_TOKEN:-replace_me}"
       },
-      "tags": ["docs", "remote"],
-      "disabled": true
+      "tags": [
+        "docs",
+        "remote"
+      ],
+      "disabled": true,
+      "blockPrivateNet": true
     }
-  }
+  },
+  "approvalTimeout": "120s",
+  "cacheTTL": "30s",
+  "auditLogPath": "",
+  "profiles": {
+    "readonly": {
+      "description": "Read-only scoped MCP endpoint (/mcp/readonly)",
+      "servers": [
+        "filesystem",
+        "github"
+      ],
+      "allowTools": [
+        "read_*",
+        "list_*",
+        "get_*",
+        "search_*"
+      ],
+      "denyTools": [
+        "delete_*",
+        "remove_*",
+        "create_*"
+      ]
+    }
+  },
+  "blockPrivateNet": false,
+  "auditMaxSizeMB": 50,
+  "rateLimitPerMin": 0
 }

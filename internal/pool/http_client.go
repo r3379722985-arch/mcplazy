@@ -22,7 +22,7 @@ import (
 )
 
 const (
-	httpClientVersion      = "0.7.9"
+	httpClientVersion      = "1.2.0"
 	mcpHTTPProtocolVersion = "2025-11-25"
 )
 
@@ -47,15 +47,26 @@ type HTTPClient struct {
 	sessMu          sync.RWMutex
 	sessionID       string
 	protocolVersion string
+	caps            ServerCapabilities
 }
 
 // StartHTTPClient creates a remote MCP HTTP client and completes the MCP initialize handshake.
 func StartHTTPClient(ctx context.Context, name string, cfg config.ServerConfig, stderrSink io.Writer) (*HTTPClient, error) {
+	dialer := &net.Dialer{
+		Timeout:   30 * time.Second,
+		KeepAlive: 30 * time.Second,
+	}
 	tr := &http.Transport{
 		Proxy:               http.ProxyFromEnvironment,
+		DialContext:         dialer.DialContext,
 		MaxIdleConns:        32,
 		MaxIdleConnsPerHost: 16,
 		IdleConnTimeout:     90 * time.Second,
+	}
+	if cfg.BlockPrivateNetEnabled() {
+		// Bypass ambient HTTP_PROXY and validate every resolved IP at connect time to prevent SSRF / DNS rebinding.
+		tr.Proxy = nil
+		tr.DialContext = safeDialContext(dialer)
 	}
 	hdrs := make(map[string]string, len(cfg.Headers))
 	for k, v := range cfg.Headers {
@@ -99,6 +110,7 @@ func StartHTTPClient(ctx context.Context, name string, cfg config.ServerConfig, 
 	if err := json.Unmarshal(initRes, &initOut); err == nil && strings.TrimSpace(initOut.ProtocolVersion) != "" {
 		c.setProtocolVersion(strings.TrimSpace(initOut.ProtocolVersion))
 	}
+	c.caps = parseServerCapabilities(initRes)
 	if err := c.Notify("notifications/initialized", nil); err != nil && c.stderrSink != nil {
 		fmt.Fprintf(c.stderrSink, "[%s] warning: notifications/initialized failed: %v\n", name, err)
 	}
@@ -192,6 +204,7 @@ func (c *HTTPClient) Call(ctx context.Context, method string, params any) (json.
 	}
 	sentSID := c.getSessionID()
 	c.applyHeaders(req, method != "initialize")
+	applyMCPMethodHeaders(req, method, rawParams)
 
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
@@ -205,6 +218,16 @@ func (c *HTTPClient) Call(ctx context.Context, method string, params any) (json.
 
 	if resp.StatusCode < 200 || resp.StatusCode >= 300 {
 		errBody, _ := io.ReadAll(io.LimitReader(resp.Body, 4096))
+		// Only 4xx JSON-RPC errors represent client/protocol-level rejections (e.g. MCP 2026-07-28 HTTP 404 + -32601).
+		// 5xx responses MUST remain infrastructure errors so the circuit breaker trips on unhealthy remote backends.
+		if resp.StatusCode >= 400 && resp.StatusCode < 500 {
+			var errRPC jsonrpc.Message
+			if json.Unmarshal(bytes.TrimSpace(errBody), &errRPC) == nil && errRPC.Error != nil {
+				if errRPC.Error.Code == jsonrpc.CodeMethodNotFound || resp.StatusCode != http.StatusNotFound {
+					return nil, errRPC.Error
+				}
+			}
+		}
 		if resp.StatusCode == http.StatusNotFound && sentSID != "" {
 			// Session expired on remote server before execution; mark dead so pool transparently reconnects.
 			c.markDead()
@@ -277,6 +300,7 @@ func (c *HTTPClient) Notify(method string, params any) error {
 		return err
 	}
 	c.applyHeaders(req, true)
+	applyMCPMethodHeaders(req, method, rawParams)
 	resp, err := c.httpClient.Do(req)
 	if err != nil {
 		return sanitizeURLError(err)
@@ -356,10 +380,11 @@ func (c *HTTPClient) markDead() {
 	})
 }
 
-func (c *HTTPClient) Done() <-chan struct{} { return c.done }
-func (c *HTTPClient) Alive() bool            { return !c.dead.Load() }
-func (c *HTTPClient) MemoryBytes() uint64    { return 0 }
-func (c *HTTPClient) ClosedByGateway() bool  { return c.closedByGateway.Load() }
+func (c *HTTPClient) Capabilities() ServerCapabilities { return c.caps }
+func (c *HTTPClient) Done() <-chan struct{}            { return c.done }
+func (c *HTTPClient) Alive() bool                      { return !c.dead.Load() }
+func (c *HTTPClient) MemoryBytes() uint64              { return 0 }
+func (c *HTTPClient) ClosedByGateway() bool            { return c.closedByGateway.Load() }
 
 // Close marks the client closed, sends a best-effort session DELETE, and releases idle HTTP connections.
 func (c *HTTPClient) Close() {
@@ -450,4 +475,29 @@ func strictRemoteRedirect(req *http.Request, via []*http.Request) error {
 		return fmt.Errorf("refusing cross-host redirect from %s:%s to %s:%s", origHost, origPort, nextHost, nextPort)
 	}
 	return nil
+}
+
+func applyMCPMethodHeaders(req *http.Request, method string, rawParams json.RawMessage) {
+	if method != "" {
+		req.Header.Set("Mcp-Method", method)
+	}
+	if len(rawParams) == 0 {
+		return
+	}
+	switch method {
+	case "tools/call", "prompts/get":
+		var p struct {
+			Name string `json:"name"`
+		}
+		if json.Unmarshal(rawParams, &p) == nil && p.Name != "" && !strings.ContainsAny(p.Name, "\r\n") {
+			req.Header.Set("Mcp-Name", p.Name)
+		}
+	case "resources/read":
+		var p struct {
+			URI string `json:"uri"`
+		}
+		if json.Unmarshal(rawParams, &p) == nil && p.URI != "" && !strings.ContainsAny(p.URI, "\r\n") {
+			req.Header.Set("Mcp-Name", p.URI)
+		}
+	}
 }

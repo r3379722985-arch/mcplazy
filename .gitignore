@@ -1,5 +1,9 @@
-dist/
+# Runtime config, caches, audit logs & build artifacts
+config.json
 tools_cache.json
-/mcplazy
-/mcplazy.exe
-/mcplazy-*
+*.jsonl
+*.tmp
+*.exe
+mcplazy
+dist/
+spills/
