@@ -419,14 +419,21 @@ func TestValidateAllowedPathsBlocksFileURIEmbeddedSchemeAndNUL(t *testing.T) {
 		t.Fatalf("expected /etc/passwd to be blocked")
 	}
 
-	// 2. Embedded :// relative path traversal and unsafe network URLs (raw, percent-encoded, double-encoded) must be blocked.
+	// 2. Embedded :// relative path traversal and unsafe network URLs (raw, single/double/triple/excessive encoding) must be blocked.
+	deeplyNested := "https://example.com/%" + strings.Repeat("25", 9) + "2e/etc/passwd"
 	for _, evil := range []string{
 		"http://../../../etc/passwd",
 		"sub/http://../../../etc/passwd",
 		"https://example.com/%2e%2e/%2e%2e/etc/passwd",
 		"https://example.com/%252e%252e/etc/passwd",
+		"https://example.com/%25252e%25252e/etc/passwd",
+		"https://example.com/100%25-done/%252e%252e/etc/passwd",
+		"HTTP://example.com/%2e%2e/etc/passwd",
+		"https://example.com/..%2f..%2fetc/passwd",
+		"https://example.com/%2e%2e%2f%2e%2e%2fetc/passwd",
 		"https://example.com/../../etc/passwd",
 		"http://example.com/../etc/passwd",
+		deeplyNested,
 	} {
 		args, _ := json.Marshal(map[string]any{"path": evil})
 		if err := ValidateAllowedPaths([]string{allowed}, allowed, args); err == nil {
@@ -436,21 +443,32 @@ func TestValidateAllowedPathsBlocksFileURIEmbeddedSchemeAndNUL(t *testing.T) {
 	for _, evilURI := range []string{
 		"https://example.com/%2e%2e/%2e%2e/etc/passwd",
 		"https://example.com/%252e%252e/etc/passwd",
+		"https://example.com/%25252e%25252e/etc/passwd",
+		"https://example.com/100%25-done/%252e%252e/etc/passwd",
+		"HTTP://example.com/%2e%2e/etc/passwd",
+		"https://example.com/..%2f..%2fetc/passwd",
+		"https://example.com/%2e%2e%2f%2e%2e%2fetc/passwd",
 		"https://example.com/../../etc/passwd",
 		"http://example.com/../etc/passwd",
+		deeplyNested,
 	} {
 		if err := ValidateFileURI([]string{allowed}, allowed, evilURI); err == nil {
 			t.Fatalf("expected unsafe network URL %q to be blocked by ValidateFileURI", evilURI)
 		}
 	}
 
-	// 3. Legitimate https:// URL without .. and non-file custom MCP URI schemes pass.
-	safeURL, _ := json.Marshal(map[string]any{"uri": "https://example.com/docs/v1/guide.md"})
-	if err := ValidateAllowedPaths([]string{allowed}, allowed, safeURL); err != nil {
-		t.Fatalf("expected clean https URL to pass, got %v", err)
-	}
-	if err := ValidateFileURI([]string{allowed}, allowed, "https://example.com/docs/v1/guide.md"); err != nil {
-		t.Fatalf("expected clean https URL to pass ValidateFileURI, got %v", err)
+	// 3. Legitimate https:// URLs (including encoded literal '%') without .. and non-file custom MCP URI schemes pass.
+	for _, cleanURL := range []string{
+		"https://example.com/docs/v1/guide.md",
+		"https://example.com/reports/100%25-done/guide.md",
+	} {
+		safeURL, _ := json.Marshal(map[string]any{"uri": cleanURL})
+		if err := ValidateAllowedPaths([]string{allowed}, allowed, safeURL); err != nil {
+			t.Fatalf("expected clean https URL %q to pass, got %v", cleanURL, err)
+		}
+		if err := ValidateFileURI([]string{allowed}, allowed, cleanURL); err != nil {
+			t.Fatalf("expected clean https URL %q to pass ValidateFileURI, got %v", cleanURL, err)
+		}
 	}
 	if err := ValidateFileURI([]string{allowed}, allowed, "postgres://db/public/users"); err != nil {
 		t.Fatalf("expected custom non-file URI scheme to pass ValidateFileURI, got %v", err)

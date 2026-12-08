@@ -168,8 +168,48 @@ func hasNetworkScheme(s string) bool {
 	return strings.HasPrefix(low, "http://") || strings.HasPrefix(low, "https://")
 }
 
-// isSafeNetworkURL permits ONLY genuine http:// or https:// URLs without parent-directory traversal segments
-// (including percent-encoded and double-encoded traversal such as %2e%2e or %252e%252e).
+func fromHexByte(b byte) (byte, bool) {
+	switch {
+	case b >= '0' && b <= '9':
+		return b - '0', true
+	case b >= 'a' && b <= 'f':
+		return b - 'a' + 10, true
+	case b >= 'A' && b <= 'F':
+		return b - 'A' + 10, true
+	default:
+		return 0, false
+	}
+}
+
+// unescapePercentOnce decodes valid %XX hex sequences once while leaving literal non-hex '%' intact.
+func unescapePercentOnce(s string) (string, bool) {
+	if !strings.ContainsRune(s, '%') {
+		return s, false
+	}
+	var sb strings.Builder
+	sb.Grow(len(s))
+	changed := false
+	for i := 0; i < len(s); i++ {
+		if s[i] == '%' && i+2 < len(s) {
+			hi, ok1 := fromHexByte(s[i+1])
+			lo, ok2 := fromHexByte(s[i+2])
+			if ok1 && ok2 {
+				sb.WriteByte(hi<<4 | lo)
+				i += 2
+				changed = true
+				continue
+			}
+		}
+		sb.WriteByte(s[i])
+	}
+	if !changed {
+		return s, false
+	}
+	return sb.String(), true
+}
+
+// isSafeNetworkURL permits ONLY genuine http:// or https:// URLs without parent-directory traversal segments.
+// Iteratively decodes nested percent-encoding until convergence (up to 8 passes; fails closed if still changing).
 func isSafeNetworkURL(s string) bool {
 	if !hasNetworkScheme(s) {
 		return false
@@ -191,18 +231,26 @@ func isSafeNetworkURL(s string) bool {
 		return false
 	}
 	cur := u.EscapedPath()
-	for pass := 0; pass < 2; pass++ {
-		unesc, uErr := url.PathUnescape(cur)
-		if uErr != nil {
+	unesc, uErr := url.PathUnescape(cur)
+	if uErr != nil || !checkSegments(unesc) {
+		return false
+	}
+	if unesc == cur {
+		return true
+	}
+	cur = unesc
+	for pass := 1; pass < 8; pass++ {
+		next, changed := unescapePercentOnce(cur)
+		if !changed {
+			return true
+		}
+		if !checkSegments(next) {
 			return false
 		}
-		if !checkSegments(unesc) {
-			return false
-		}
-		if unesc == cur {
-			break
-		}
-		cur = unesc
+		cur = next
+	}
+	if _, stillChanging := unescapePercentOnce(cur); stillChanging {
+		return false
 	}
 	return true
 }
